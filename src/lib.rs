@@ -5,5 +5,7 @@
 
 pub mod api;
 pub mod app;
+pub mod call;
+pub mod eventlog;
 pub mod state;
 pub mod text_input;
