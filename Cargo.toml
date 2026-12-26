@@ -1,0 +1,12 @@
+[package]
+name = "muse-windows-harness-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+unicode-segmentation = "1.14.0"
+ureq = "3.6.0"
