@@ -1,6 +1,6 @@
 # muse-windows-harness-desktop
 
-Muse Windows Harness のデスクトップアプリ。純 Rust + [GPUI](https://github.com/zed-industries/gpui)（`gpui 0.3.0`、Apache-2.0）で作られている。Tauri・Electrobun・Web フロントエンドは使っていない。
+Muse Windows Harness のデスクトップアプリ。純 Rust + [GPUI](https://github.com/zed-industries/gpui)（`gpui 0.3.0`、Apache-2.0）で作られている。Tauri・Electrobun・Web フロントエンドは使っていない。バージョン 0.3.0。
 
 Python 製ハーネス `muse-windows-harness` のローカル API（`muse-win-harness api`）と HTTP で通信し、チャット・serve 制御・YOLO 切替・アクティビティ表示を行う。
 
@@ -67,6 +67,24 @@ src/
 
 ## インストール（Windows）
 
+### setup.bat でまとめてセットアップする（推奨）
+
+ハーネス側のリポジトリにある `setup.bat` が、ハーネスのインストール、デスクトップアプリの clone＋ビルド、API の起動と health 確認までを 1 コマンドで行います。
+
+```bat
+git clone https://github.com/nezumi0627/muse-windows-harness.git
+cd muse-windows-harness
+setup.bat
+```
+
+ビルドしたバイナリは `..\muse-windows-harness-desktop\target\release\muse-windows-harness-desktop.exe` です。API は別ウィンドウで起動したままになるので、そのままアプリを起動できます。
+
+- Python 3.11 以上（`py` ランチャー）が必要です。無い場合は setup.bat がどこで止まったか分かるエラーを出します。
+- Rust（cargo）が無い場合はデスクトップアプリのビルドだけスキップして警告を出します。後から https://rustup.rs/ で Rust を入れて `setup.bat` をもう一度実行してください。
+- ペアリングがまだの場合は警告だけ出して続行します（chat / serve / call を使うには先に `muse-windows-pairing` でペアリングが必要です）。
+
+### 手動でビルドする（代替手順）
+
 前提: Rust（[rustup](https://rustup.rs/) でインストール）と Python 製ハーネス
 `muse-windows-harness`（`muse-win-harness` コマンドが PATH にあること）。
 
@@ -95,6 +113,8 @@ cargo run
 ```
 
 ## Windows でのビルド手順
+
+推奨はハーネス側の `setup.bat`（上の「インストール」参照）です。手動の場合は次の通りです。
 
 1. Rust をインストールする（`rustup`）。
 2. このリポジトリを clone する。
