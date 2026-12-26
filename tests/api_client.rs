@@ -66,6 +66,32 @@ fn api_client_against_mock() {
     assert_eq!(messages[1].role, "muse");
     assert!(messages[1].text.contains("main"));
 
+    // Diff fetch by message id: only what follows m1.
+    let diff = client
+        .messages("main", Some("m1"))
+        .expect("messages since id");
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].id, "m2");
+
+    // Diff fetch by ISO timestamp: only messages with a later ts.
+    let diff_ts = client
+        .messages("main", Some("2026-12-27T03:00:00+09:00"))
+        .expect("messages since ts");
+    assert_eq!(diff_ts.len(), 1);
+    assert_eq!(diff_ts[0].id, "m2");
+
+    // Diff fetch past the end: nothing new.
+    let empty = client
+        .messages("main", Some("m2"))
+        .expect("messages since last id");
+    assert!(empty.is_empty());
+
+    // Unknown `since` id: the server answers with the full list.
+    let full = client
+        .messages("main", Some("gone-after-restart"))
+        .expect("messages since unknown id");
+    assert_eq!(full.len(), 2);
+
     let activity = client.activity().expect("activity");
     assert_eq!(activity.len(), 2);
     assert!(activity[0].ok);

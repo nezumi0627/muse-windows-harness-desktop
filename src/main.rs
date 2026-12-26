@@ -34,9 +34,12 @@ fn main() {
                 |_, cx| {
                     let client = Arc::new(ApiClient::new());
                     let send_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                    let failed_send: Arc<
+                        Mutex<Option<muse_windows_harness_desktop::app::FailedSend>>,
+                    > = Arc::new(Mutex::new(None));
                     let current_session: Arc<RwLock<String>> =
                         Arc::new(RwLock::new("main".to_string()));
-                    cx.new(|cx| AppView::new(cx, client, send_error, current_session))
+                    cx.new(|cx| AppView::new(cx, client, send_error, failed_send, current_session))
                 },
             );
             cx.spawn(async move |cx| {

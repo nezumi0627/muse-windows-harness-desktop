@@ -8,9 +8,9 @@ use std::sync::Arc;
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla,
-    point, prelude::*, px, relative, rgb, rgba, size, white,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
+    point, prelude::*, px, relative, rgb, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -70,6 +70,10 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     on_submit: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    // Theme colours, set by the app view (defaults are the light theme).
+    bg_color: u32,
+    accent_color: u32,
+    muted_color: u32,
 }
 
 impl TextInput {
@@ -89,11 +93,23 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             on_submit,
+            bg_color: 0xffffff,
+            accent_color: 0x2563eb,
+            muted_color: 0x666666,
         }
     }
 
     pub fn text(&self) -> String {
         self.content.to_string()
+    }
+
+    /// Apply the current theme colours (background, accent, muted text).
+    /// The app view calls this when the theme changes; the next render
+    /// picks the new colours up.
+    pub fn set_colors(&mut self, bg: u32, accent: u32, muted: u32) {
+        self.bg_color = bg;
+        self.accent_color = accent;
+        self.muted_color = muted;
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -572,9 +588,16 @@ impl Element for TextElement {
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
+        let accent = rgb(input.accent_color);
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0., 0.45))
+            (
+                input.placeholder.clone(),
+                gpui::Hsla::from(Rgba {
+                    a: 0.6,
+                    ..rgb(input.muted_color)
+                }),
+            )
         } else {
             (content, style.color)
         };
@@ -628,7 +651,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0x2563eb),
+                    accent,
                 )),
             )
         } else {
@@ -644,7 +667,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x2563eb33),
+                    Rgba { a: 0.2, ..accent },
                 )),
                 None,
             )
@@ -724,7 +747,7 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .bg(white())
+            .bg(rgb(self.bg_color))
             .line_height(px(30.))
             .text_size(px(15.))
             .child(
@@ -733,7 +756,7 @@ impl Render for TextInput {
                     .w_full()
                     .px(px(8.))
                     .py(px(4.))
-                    .bg(white())
+                    .bg(rgb(self.bg_color))
                     .child(TextElement { input: cx.entity() }),
             )
     }

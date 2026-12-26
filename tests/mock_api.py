@@ -5,6 +5,7 @@ otherwise answers 401. Only used by tests/api_client.rs.
 """
 
 import json
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -57,10 +58,25 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/messages":
             qs = parse_qs(parsed.query)
             session = qs.get("session", ["main"])[0]
-            self._send_json(200, {"messages": [
+            messages = [
                 {"id": "m1", "role": "user", "text": "hello", "ts": "2026-12-27T03:00:00+09:00"},
                 {"id": "m2", "role": "muse", "text": "hi from " + session, "ts": "2026-12-27T03:00:01+09:00"},
-            ]})
+            ]
+            # `since` mirrors the real harness: an ISO timestamp keeps
+            # messages with a later ts; a message id keeps what follows it;
+            # an unknown id returns everything.
+            since = qs.get("since", [None])[0]
+            if since:
+                try:
+                    moment = datetime.fromisoformat(since.replace("Z", "+00:00"))
+                    messages = [m for m in messages
+                                if datetime.fromisoformat(m["ts"]) > moment]
+                except ValueError:
+                    for index, m in enumerate(messages):
+                        if m["id"] == since:
+                            messages = messages[index + 1:]
+                            break
+            self._send_json(200, {"messages": messages})
         elif parsed.path == "/api/activity":
             self._send_json(200, {"entries": [
                 {"ts": "2026-12-27T03:00:00+09:00", "command": "file.read", "result": "ok", "ok": True},

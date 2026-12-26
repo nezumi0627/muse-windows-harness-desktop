@@ -6,27 +6,149 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Entity, Focusable, MouseButton, Render, Window, div, prelude::*, px, rgb,
+    ClickEvent, Context, Entity, Focusable, MouseButton, Pixels, Render, ScrollHandle, Window, div,
+    prelude::*, px, rgb,
 };
 
 use crate::api::{
     ActivityEntry, ApiClient, ApiError, ChatMessage, Status, try_spawn_api, wait_for_api,
 };
+use crate::state::{AppState, ThemeMode};
 use crate::text_input::TextInput;
 
 // ---- palette: flat single colour + one accent ----
-const BG: u32 = 0xffffff;
-const PANEL: u32 = 0xf5f5f5;
-const BORDER: u32 = 0xd9d9d9;
-const TEXT: u32 = 0x1a1a1a;
-const MUTED: u32 = 0x666666;
-const ACCENT: u32 = 0x2563eb;
-const ACCENT_TEXT: u32 = 0xffffff;
-const OK: u32 = 0x1a7f37;
-const BAD: u32 = 0xc0392b;
-const WARN_BG: u32 = 0xfdf3d7;
-const WARN_BORDER: u32 = 0xd9a406;
-const MUSE_BG: u32 = 0xeef4ff;
+#[derive(Debug, Clone, Copy)]
+pub struct Theme {
+    pub bg: u32,
+    pub panel: u32,
+    pub border: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub accent_text: u32,
+    pub ok: u32,
+    pub bad: u32,
+    pub warn_bg: u32,
+    pub warn_border: u32,
+    pub muse_bg: u32,
+}
+
+const LIGHT_THEME: Theme = Theme {
+    bg: 0xffffff,
+    panel: 0xf5f5f5,
+    border: 0xd9d9d9,
+    text: 0x1a1a1a,
+    muted: 0x666666,
+    accent: 0x2563eb,
+    accent_text: 0xffffff,
+    ok: 0x1a7f37,
+    bad: 0xc0392b,
+    warn_bg: 0xfdf3d7,
+    warn_border: 0xd9a406,
+    muse_bg: 0xeef4ff,
+};
+
+const DARK_THEME: Theme = Theme {
+    bg: 0x1e1e1e,
+    panel: 0x252526,
+    border: 0x3d3d3d,
+    text: 0xe8e8e8,
+    muted: 0x9e9e9e,
+    accent: 0x3b82f6,
+    accent_text: 0xffffff,
+    ok: 0x3fb950,
+    bad: 0xf85149,
+    warn_bg: 0x3d2f04,
+    warn_border: 0xd9a406,
+    muse_bg: 0x1f2c47,
+};
+
+fn theme_colors(mode: ThemeMode) -> Theme {
+    match mode {
+        ThemeMode::Light => LIGHT_THEME,
+        ThemeMode::Dark => DARK_THEME,
+    }
+}
+
+/// A send that failed, kept so the user can retry it.
+#[derive(Debug, Clone)]
+pub struct FailedSend {
+    pub text: String,
+    pub session: String,
+}
+
+/// Send `text` to `session` on a worker thread. On success both shared
+/// slots are cleared; on failure the error slot is set and the message is
+/// kept in the retry slot.
+fn spawn_send(
+    client: Arc<ApiClient>,
+    error_slot: Arc<Mutex<Option<String>>>,
+    retry_slot: Arc<Mutex<Option<FailedSend>>>,
+    text: String,
+    session: String,
+) {
+    std::thread::spawn(move || match client.send_chat(&text, &session) {
+        Ok(_) => {
+            if let Ok(mut slot) = error_slot.lock() {
+                *slot = None;
+            }
+            if let Ok(mut slot) = retry_slot.lock() {
+                *slot = None;
+            }
+        }
+        Err(e) => {
+            if let Ok(mut slot) = error_slot.lock() {
+                *slot = Some(format!("送信に失敗しました: {e}"));
+            }
+            if let Ok(mut slot) = retry_slot.lock() {
+                *slot = Some(FailedSend {
+                    text: text.clone(),
+                    session: session.clone(),
+                });
+            }
+        }
+    });
+}
+
+/// Merge freshly fetched messages into the list we already show.
+///
+/// - Diff fetch (`is_diff`): append only messages we have not seen yet
+///   (matched by id; empty ids are always treated as new).
+/// - Full fetch: replace the list outright.
+/// Returns true when at least one unseen message arrived. The server may
+/// answer a diff fetch with the full list (e.g. the `since` id is gone
+/// after an API restart); de-duplication by id covers that case.
+fn merge_messages(
+    existing: &mut Vec<ChatMessage>,
+    fetched: Vec<ChatMessage>,
+    is_diff: bool,
+) -> bool {
+    if is_diff {
+        let mut added = false;
+        for msg in fetched {
+            let known = !msg.id.is_empty() && existing.iter().any(|m| m.id == msg.id);
+            if !known {
+                existing.push(msg);
+                added = true;
+            }
+        }
+        added
+    } else {
+        let added = fetched
+            .iter()
+            .any(|m| !m.id.is_empty() && !existing.iter().any(|e| e.id == m.id))
+            || (!fetched.is_empty() && existing.is_empty());
+        *existing = fetched;
+        added
+    }
+}
+
+/// True when the chat list is scrolled to (or near) the bottom, so new
+/// messages may pull it down without yanking a user who is reading history.
+/// `offset` is negative-or-zero (0 at the top, `-max_offset` at the bottom).
+fn is_near_bottom(offset: Pixels, max_offset: Pixels) -> bool {
+    offset + max_offset < px(24.)
+}
 
 pub struct AppView {
     client: Arc<ApiClient>,
@@ -35,11 +157,15 @@ pub struct AppView {
     status: Option<Status>,
     status_error: Option<String>,
     messages: Vec<ChatMessage>,
+    last_message_id: Option<String>,
+    chat_scroll: ScrollHandle,
     session: String,
     sessions: Vec<String>,
     activity: Vec<ActivityEntry>,
     yolo_confirm: bool,
+    theme: ThemeMode,
     send_error: Arc<Mutex<Option<String>>>,
+    failed_send: Arc<Mutex<Option<FailedSend>>>,
     current_session: Arc<RwLock<String>>,
 }
 
@@ -48,35 +174,40 @@ impl AppView {
         cx: &mut Context<Self>,
         client: Arc<ApiClient>,
         send_error: Arc<Mutex<Option<String>>>,
+        failed_send: Arc<Mutex<Option<FailedSend>>>,
         current_session: Arc<RwLock<String>>,
     ) -> Self {
+        // Restore the previous run's sessions / current session / theme.
+        let saved = AppState::load();
+        let theme = saved.theme;
+        let sessions = saved.sessions;
+        let session = saved.current_session.clone();
+        if let Ok(mut current) = current_session.write() {
+            *current = session.clone();
+        }
+
         let submit_client = client.clone();
         let submit_session = current_session.clone();
         let submit_error = send_error.clone();
+        let submit_retry = failed_send.clone();
         let on_submit: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text: String| {
-            let client = submit_client.clone();
-            let session = submit_session.clone();
-            let error_slot = submit_error.clone();
-            std::thread::spawn(move || {
-                let session = session
-                    .read()
-                    .map(|s| s.clone())
-                    .unwrap_or_else(|_| "main".into());
-                match client.send_chat(&text, &session) {
-                    Ok(_) => {
-                        if let Ok(mut slot) = error_slot.lock() {
-                            *slot = None;
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut slot) = error_slot.lock() {
-                            *slot = Some(format!("送信に失敗しました: {e}"));
-                        }
-                    }
-                }
-            });
+            let session = submit_session
+                .read()
+                .map(|s| s.clone())
+                .unwrap_or_else(|_| "main".into());
+            spawn_send(
+                submit_client.clone(),
+                submit_error.clone(),
+                submit_retry.clone(),
+                text,
+                session,
+            );
         });
         let input = cx.new(|cx| TextInput::new(cx, "Muse にメッセージを送る…", Some(on_submit)));
+        let colors = theme_colors(theme);
+        input.update(cx, |input, _| {
+            input.set_colors(colors.bg, colors.accent, colors.muted)
+        });
         let mut view = Self {
             client,
             input,
@@ -84,11 +215,15 @@ impl AppView {
             status: None,
             status_error: None,
             messages: Vec::new(),
-            session: "main".to_string(),
-            sessions: vec!["main".to_string()],
+            last_message_id: None,
+            chat_scroll: ScrollHandle::new(),
+            session,
+            sessions,
             activity: Vec::new(),
             yolo_confirm: false,
+            theme,
             send_error,
+            failed_send,
             current_session,
         };
         view.start_polling(cx);
@@ -100,25 +235,47 @@ impl AppView {
         self.input.read(cx).focus_handle(cx)
     }
 
+    fn theme(&self) -> Theme {
+        theme_colors(self.theme)
+    }
+
+    /// Persist sessions / current session / theme for the next run.
+    fn save_state(&self) {
+        AppState {
+            theme: self.theme,
+            sessions: self.sessions.clone(),
+            current_session: self.session.clone(),
+        }
+        .save();
+    }
+
+    fn is_chat_at_bottom(&self) -> bool {
+        is_near_bottom(self.chat_scroll.offset().y, self.chat_scroll.max_offset().y)
+    }
+
     /// Poll /api/status, /api/messages and /api/activity every 2 seconds.
+    /// Messages are fetched incrementally: after the first full fetch, only
+    /// messages after the last seen message id are requested (`since`).
     /// If the API is not running, try once to start `muse-win-harness api`.
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let current_session = self.current_session.clone();
         cx.spawn(async move |view, cx| {
             let mut spawn_attempted = false;
             loop {
+                // Read the session and the diff cursor from the view first.
+                let Ok((session, since)) =
+                    view.update(cx, |view, _| (view.session.clone(), view.last_message_id.clone()))
+                else {
+                    break;
+                };
                 let (status, messages, activity) = {
                     let client = client.clone();
-                    let current_session = current_session.clone();
+                    let session = session.clone();
+                    let since = since.clone();
                     cx.background_executor()
                         .spawn(async move {
                             let status = client.status();
-                            let session = current_session
-                                .read()
-                                .map(|s| s.clone())
-                                .unwrap_or_else(|_| "main".into());
-                            let messages = client.messages(&session, None);
+                            let messages = client.messages(&session, since.as_deref());
                             let activity = client.activity();
                             (status, messages, activity)
                         })
@@ -152,8 +309,19 @@ impl AppView {
                             }
                         }
                     }
-                    if let Ok(messages) = messages {
-                        view.messages = messages;
+                    if let Ok(fetched) = messages {
+                        // Drop the result if the user switched sessions mid-flight.
+                        if session == view.session {
+                            let was_at_bottom = view.is_chat_at_bottom();
+                            let had_messages = !view.messages.is_empty();
+                            let added =
+                                merge_messages(&mut view.messages, fetched, since.is_some());
+                            view.last_message_id =
+                                view.messages.last().map(|m| m.id.clone());
+                            if added && (was_at_bottom || !had_messages) {
+                                view.chat_scroll.scroll_to_bottom();
+                            }
+                        }
                     }
                     if let Ok(activity) = activity {
                         view.activity = activity;
@@ -247,6 +415,38 @@ impl AppView {
         .detach();
     }
 
+    fn on_theme_toggle(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.theme = match self.theme {
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+        };
+        let colors = self.theme();
+        self.input.update(cx, |input, _| {
+            input.set_colors(colors.bg, colors.accent, colors.muted)
+        });
+        self.save_state();
+        cx.notify();
+    }
+
+    fn on_retry_send(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(failed) = self
+            .failed_send
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        else {
+            return;
+        };
+        spawn_send(
+            self.client.clone(),
+            self.send_error.clone(),
+            self.failed_send.clone(),
+            failed.text,
+            failed.session,
+        );
+        cx.notify();
+    }
+
     fn on_new_session(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -255,28 +455,31 @@ impl AppView {
         let id = format!("chat-{secs}");
         self.sessions.push(id.clone());
         self.switch_session(&id, cx);
+        self.save_state();
     }
 
     fn switch_session(&mut self, id: &str, cx: &mut Context<Self>) {
         self.session = id.to_string();
         self.messages.clear();
+        self.last_message_id = None;
         if let Ok(mut current) = self.current_session.write() {
             *current = id.to_string();
         }
+        self.save_state();
         cx.notify();
     }
 
-    fn status_row(label: &str, value: &str, good: Option<bool>) -> gpui::Div {
+    fn status_row(theme: &Theme, label: &str, value: &str, good: Option<bool>) -> gpui::Div {
         let color = match good {
-            Some(true) => rgb(OK),
-            Some(false) => rgb(BAD),
-            None => rgb(MUTED),
+            Some(true) => rgb(theme.ok),
+            Some(false) => rgb(theme.bad),
+            None => rgb(theme.muted),
         };
         div()
             .flex()
             .flex_row()
             .justify_between()
-            .child(div().text_color(rgb(MUTED)).child(label.to_string()))
+            .child(div().text_color(rgb(theme.muted)).child(label.to_string()))
             .child(div().text_color(color).child(value.to_string()))
     }
 }
@@ -287,7 +490,7 @@ impl gpui::Focusable for AppView {
     }
 }
 
-fn message_bubble(msg: &ChatMessage) -> gpui::Div {
+fn message_bubble(msg: &ChatMessage, theme: &Theme) -> gpui::Div {
     let is_muse = msg.role == "muse";
     let label = if is_muse { "Muse" } else { "あなた" };
     let mut bubble = div()
@@ -298,11 +501,11 @@ fn message_bubble(msg: &ChatMessage) -> gpui::Div {
         .py_2()
         .rounded_md()
         .border_1()
-        .border_color(rgb(BORDER));
+        .border_color(rgb(theme.border));
     if is_muse {
-        bubble = bubble.bg(rgb(MUSE_BG));
+        bubble = bubble.bg(rgb(theme.muse_bg));
     } else {
-        bubble = bubble.bg(rgb(BG));
+        bubble = bubble.bg(rgb(theme.bg));
     }
     bubble = bubble.child(
         div()
@@ -312,16 +515,25 @@ fn message_bubble(msg: &ChatMessage) -> gpui::Div {
             .child(
                 div()
                     .text_sm()
-                    .text_color(if is_muse { rgb(ACCENT) } else { rgb(MUTED) })
+                    .text_color(if is_muse {
+                        rgb(theme.accent)
+                    } else {
+                        rgb(theme.muted)
+                    })
                     .child(label.to_string()),
             )
-            .child(div().text_sm().text_color(rgb(MUTED)).child(msg.ts.clone())),
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(theme.muted))
+                    .child(msg.ts.clone()),
+            ),
     );
     for line in msg.text.lines() {
         bubble = bubble.child(
             div()
                 .text_sm()
-                .text_color(rgb(TEXT))
+                .text_color(rgb(theme.text))
                 .child(line.to_string()),
         );
     }
@@ -329,7 +541,7 @@ fn message_bubble(msg: &ChatMessage) -> gpui::Div {
         bubble = bubble.child(
             div()
                 .text_sm()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme.muted))
                 .child("(空のメッセージ)"),
         );
     }
@@ -338,6 +550,7 @@ fn message_bubble(msg: &ChatMessage) -> gpui::Div {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
         let status = self.status.clone();
         let serve_running = status.as_ref().map(|s| s.serve_running).unwrap_or(false);
         let yolo = status.as_ref().map(|s| s.yolo).unwrap_or(false);
@@ -348,15 +561,15 @@ impl Render for AppView {
             .flex_col()
             .w(px(220.))
             .h_full()
-            .bg(rgb(PANEL))
+            .bg(rgb(t.panel))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(t.border))
             .p_3()
             .gap_3()
             .child(
                 div()
                     .text_lg()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(t.text))
                     .child("Muse Harness".to_string()),
             )
             .child(
@@ -366,11 +579,13 @@ impl Render for AppView {
                         .flex_col()
                         .gap_1()
                         .child(Self::status_row(
+                            &t,
                             "ペアリング",
                             if s.paired { "済み" } else { "未完了" },
                             Some(s.paired),
                         ))
                         .child(Self::status_row(
+                            &t,
                             "VM接続",
                             if s.vm_connected {
                                 "接続中"
@@ -380,6 +595,7 @@ impl Render for AppView {
                             Some(s.vm_connected),
                         ))
                         .child(Self::status_row(
+                            &t,
                             "serve",
                             if s.serve_running {
                                 "実行中"
@@ -389,11 +605,13 @@ impl Render for AppView {
                             None,
                         ))
                         .child(Self::status_row(
+                            &t,
                             "YOLO",
                             if s.yolo { "有効" } else { "無効" },
                             if s.yolo { Some(false) } else { Some(true) },
                         ))
                         .child(Self::status_row(
+                            &t,
                             "バージョン",
                             if s.version.is_empty() {
                                 "-"
@@ -404,7 +622,7 @@ impl Render for AppView {
                         )),
                     None => div()
                         .text_sm()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(t.muted))
                         .child("状態を取得できません"),
                 }),
             );
@@ -416,8 +634,12 @@ impl Render for AppView {
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(if serve_running { rgb(BAD) } else { rgb(ACCENT) })
-                .text_color(rgb(ACCENT_TEXT))
+                .bg(if serve_running {
+                    rgb(t.bad)
+                } else {
+                    rgb(t.accent)
+                })
+                .text_color(rgb(t.accent_text))
                 .cursor_pointer()
                 .hover(|style| style.opacity(0.85))
                 .on_click(cx.listener(Self::on_serve_toggle))
@@ -436,9 +658,9 @@ impl Render for AppView {
                 .py_2()
                 .rounded_md()
                 .border_1()
-                .border_color(if yolo { rgb(BAD) } else { rgb(BORDER) })
-                .bg(if yolo { rgb(WARN_BG) } else { rgb(BG) })
-                .text_color(rgb(TEXT))
+                .border_color(if yolo { rgb(t.bad) } else { rgb(t.border) })
+                .bg(if yolo { rgb(t.warn_bg) } else { rgb(t.bg) })
+                .text_color(rgb(t.text))
                 .cursor_pointer()
                 .hover(|style| style.opacity(0.85))
                 .on_click(cx.listener(Self::on_yolo_toggle))
@@ -460,12 +682,12 @@ impl Render for AppView {
                     .p_3()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(WARN_BORDER))
-                    .bg(rgb(WARN_BG))
+                    .border_color(rgb(t.warn_border))
+                    .bg(rgb(t.warn_bg))
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(t.text))
                             .child("YOLOを有効にすると、Museが確認なしでコマンドを実行します。取り消しできない操作が実行される可能性があります。"),
                     )
                     .child(
@@ -479,8 +701,8 @@ impl Render for AppView {
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
-                                    .bg(rgb(BAD))
-                                    .text_color(rgb(ACCENT_TEXT))
+                                    .bg(rgb(t.bad))
+                                    .text_color(rgb(t.accent_text))
                                     .cursor_pointer()
                                     .on_click(cx.listener(Self::on_yolo_confirm))
                                     .child("有効にする"),
@@ -492,8 +714,8 @@ impl Render for AppView {
                                     .py_1()
                                     .rounded_md()
                                     .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .bg(rgb(BG))
+                                    .border_color(rgb(t.border))
+                                    .bg(rgb(t.bg))
                                     .cursor_pointer()
                                     .on_click(cx.listener(Self::on_yolo_cancel))
                                     .child("キャンセル"),
@@ -502,11 +724,31 @@ impl Render for AppView {
             );
         }
 
+        // theme toggle
+        sidebar = sidebar.child(
+            div()
+                .id("theme-toggle")
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(t.border))
+                .bg(rgb(t.bg))
+                .text_color(rgb(t.text))
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.85))
+                .on_click(cx.listener(Self::on_theme_toggle))
+                .child(match self.theme {
+                    ThemeMode::Light => "テーマ: ライト（ダークにする）",
+                    ThemeMode::Dark => "テーマ: ダーク（ライトにする）",
+                }),
+        );
+
         // sessions
         let mut session_list = div().flex().flex_col().gap_1().child(
             div()
                 .text_sm()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(t.muted))
                 .child("チャット".to_string()),
         );
         for id in self.sessions.clone() {
@@ -518,8 +760,12 @@ impl Render for AppView {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(if active { rgb(ACCENT) } else { rgb(PANEL) })
-                    .text_color(if active { rgb(ACCENT_TEXT) } else { rgb(TEXT) })
+                    .bg(if active { rgb(t.accent) } else { rgb(t.panel) })
+                    .text_color(if active {
+                        rgb(t.accent_text)
+                    } else {
+                        rgb(t.text)
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                         view.switch_session(&id_clone, cx);
@@ -534,8 +780,8 @@ impl Render for AppView {
                 .py_1()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(BG))
+                .border_color(rgb(t.border))
+                .bg(rgb(t.bg))
                 .cursor_pointer()
                 .on_click(cx.listener(Self::on_new_session))
                 .child("＋ 新規チャット"),
@@ -548,29 +794,63 @@ impl Render for AppView {
             .clone()
             .or_else(|| self.send_error.lock().ok().and_then(|g| g.clone()));
         if let Some(err) = error_text {
-            sidebar = sidebar.child(div().text_sm().text_color(rgb(BAD)).child(err));
+            sidebar = sidebar.child(div().text_sm().text_color(rgb(t.bad)).child(err));
+        }
+        // retry button for a failed send
+        if let Some(failed) = self.failed_send.lock().ok().and_then(|g| g.clone()) {
+            let preview: String = failed.text.chars().take(60).collect();
+            sidebar = sidebar.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(t.warn_border))
+                    .bg(rgb(t.warn_bg))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(t.text))
+                            .child(format!("送信できなかったメッセージ: {preview}")),
+                    )
+                    .child(
+                        div()
+                            .id("retry-send")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(t.accent))
+                            .text_color(rgb(t.accent_text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(Self::on_retry_send))
+                            .child("再送する"),
+                    ),
+            );
         }
 
         // ---- chat column ----
-        let mut chat = div().flex().flex_col().flex_1().h_full().bg(rgb(BG));
+        let mut chat = div().flex().flex_col().flex_1().h_full().bg(rgb(t.bg));
         let mut list = div()
             .id("chat-list")
             .flex()
             .flex_col()
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&self.chat_scroll)
             .p_3()
             .gap_2();
         if self.messages.is_empty() {
             list = list.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(t.muted))
                     .child("まだメッセージがありません。Muse に話しかけてください。"),
             );
         } else {
             for msg in &self.messages {
-                list = list.child(message_bubble(msg));
+                list = list.child(message_bubble(msg, &t));
             }
         }
         chat = chat.child(list);
@@ -581,12 +861,12 @@ impl Render for AppView {
                 .gap_2()
                 .p_3()
                 .border_t_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(t.border))
                 .child(
                     div()
                         .flex_1()
                         .border_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(t.border))
                         .rounded_md()
                         .child(self.input.clone()),
                 )
@@ -596,8 +876,8 @@ impl Render for AppView {
                         .px_4()
                         .py_2()
                         .rounded_md()
-                        .bg(rgb(ACCENT))
-                        .text_color(rgb(ACCENT_TEXT))
+                        .bg(rgb(t.accent))
+                        .text_color(rgb(t.accent_text))
                         .cursor_pointer()
                         .hover(|style| style.opacity(0.85))
                         .on_mouse_down(
@@ -611,27 +891,18 @@ impl Render for AppView {
                                     input.clear(window, cx);
                                 });
                                 // Reuse the same submit path as Enter.
-                                let client = view.client.clone();
-                                let session = view.current_session.clone();
-                                let error_slot = view.send_error.clone();
-                                std::thread::spawn(move || {
-                                    let session = session
-                                        .read()
-                                        .map(|s| s.clone())
-                                        .unwrap_or_else(|_| "main".into());
-                                    match client.send_chat(&text, &session) {
-                                        Ok(_) => {
-                                            if let Ok(mut slot) = error_slot.lock() {
-                                                *slot = None;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if let Ok(mut slot) = error_slot.lock() {
-                                                *slot = Some(format!("送信に失敗しました: {e}"));
-                                            }
-                                        }
-                                    }
-                                });
+                                let session = view
+                                    .current_session
+                                    .read()
+                                    .map(|s| s.clone())
+                                    .unwrap_or_else(|_| "main".into());
+                                spawn_send(
+                                    view.client.clone(),
+                                    view.send_error.clone(),
+                                    view.failed_send.clone(),
+                                    text,
+                                    session,
+                                );
                             }),
                         )
                         .child("送信"),
@@ -644,22 +915,22 @@ impl Render for AppView {
             .flex_col()
             .w(px(280.))
             .h_full()
-            .bg(rgb(PANEL))
+            .bg(rgb(t.panel))
             .border_l_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(t.border))
             .p_3()
             .gap_2()
             .child(
                 div()
                     .text_lg()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(t.text))
                     .child("アクティビティ".to_string()),
             );
         if self.activity.is_empty() {
             activity_panel = activity_panel.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(t.muted))
                     .child("まだアクティビティがありません。"),
             );
         } else {
@@ -680,8 +951,8 @@ impl Render for AppView {
                         .p_2()
                         .rounded_md()
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(BG))
+                        .border_color(rgb(t.border))
+                        .bg(rgb(t.bg))
                         .child(
                             div()
                                 .flex()
@@ -690,23 +961,23 @@ impl Render for AppView {
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(t.text))
                                         .child(entry.command.clone()),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(if entry.ok { rgb(OK) } else { rgb(BAD) })
+                                        .text_color(if entry.ok { rgb(t.ok) } else { rgb(t.bad) })
                                         .child(if entry.ok { "成功" } else { "失敗" }),
                                 ),
                         )
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(t.muted))
                                 .child(entry.ts.clone()),
                         )
-                        .child(div().text_sm().text_color(rgb(TEXT)).child(result)),
+                        .child(div().text_sm().text_color(rgb(t.text)).child(result)),
                 );
             }
             activity_panel = activity_panel.child(list);
@@ -716,10 +987,92 @@ impl Render for AppView {
             .flex()
             .flex_row()
             .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(t.bg))
+            .text_color(rgb(t.text))
             .child(sidebar)
             .child(chat)
             .child(activity_panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            role: "user".to_string(),
+            text: text.to_string(),
+            ts: "2026-12-27T03:00:00+09:00".to_string(),
+        }
+    }
+
+    #[test]
+    fn diff_merge_appends_only_new_messages() {
+        let mut existing = vec![msg("m1", "hello")];
+        let added = merge_messages(
+            &mut existing,
+            vec![msg("m1", "hello"), msg("m2", "hi")],
+            true,
+        );
+        assert!(added);
+        assert_eq!(existing.len(), 2);
+        assert_eq!(existing[1].id, "m2");
+    }
+
+    #[test]
+    fn diff_merge_with_no_new_messages_is_noop() {
+        let mut existing = vec![msg("m1", "hello")];
+        let added = merge_messages(&mut existing, vec![msg("m1", "hello")], true);
+        assert!(!added);
+        assert_eq!(existing.len(), 1);
+    }
+
+    #[test]
+    fn diff_merge_survives_full_list_answer() {
+        // The server answers a diff fetch with the whole list when the
+        // `since` id is gone (e.g. after an API restart).
+        let mut existing = vec![msg("m1", "hello"), msg("m2", "hi")];
+        let added = merge_messages(
+            &mut existing,
+            vec![msg("m1", "hello"), msg("m2", "hi"), msg("m3", "yo")],
+            true,
+        );
+        assert!(added);
+        assert_eq!(existing.len(), 3);
+    }
+
+    #[test]
+    fn full_merge_replaces_and_reports_newcomers() {
+        let mut existing = vec![msg("m1", "hello")];
+        let added = merge_messages(
+            &mut existing,
+            vec![msg("m1", "hello"), msg("m2", "hi")],
+            false,
+        );
+        assert!(added);
+        assert_eq!(existing.len(), 2);
+
+        let mut existing = vec![msg("m1", "hello")];
+        let added = merge_messages(&mut existing, vec![msg("m1", "hello")], false);
+        assert!(!added);
+    }
+
+    #[test]
+    fn full_merge_into_empty_list_reports_added() {
+        let mut existing = vec![];
+        let added = merge_messages(&mut existing, vec![msg("m1", "hello")], false);
+        assert!(added);
+    }
+
+    #[test]
+    fn near_bottom_detection() {
+        // offset 0 at the top, -max_offset at the bottom.
+        assert!(is_near_bottom(px(0.), px(0.)));
+        assert!(is_near_bottom(px(-500.), px(500.)));
+        assert!(is_near_bottom(px(-490.), px(500.)));
+        assert!(!is_near_bottom(px(0.), px(500.)));
+        assert!(!is_near_bottom(px(-100.), px(500.)));
     }
 }
