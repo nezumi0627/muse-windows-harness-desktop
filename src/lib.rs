@@ -5,4 +5,5 @@
 
 pub mod api;
 pub mod app;
+pub mod state;
 pub mod text_input;
