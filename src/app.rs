@@ -3,7 +3,7 @@
 //! accent colour, system font, native-style lists.
 
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     ClickEvent, Context, Entity, Focusable, MouseButton, Pixels, Render, ScrollHandle, Window, div,
@@ -13,6 +13,8 @@ use gpui::{
 use crate::api::{
     ActivityEntry, ApiClient, ApiError, ChatMessage, Status, try_spawn_api, wait_for_api,
 };
+use crate::call::{CallKind, CallManager, CallPhase};
+use crate::eventlog::{EventLog, now_hhmmss};
 use crate::state::{AppState, ThemeMode};
 use crate::text_input::TextInput;
 
@@ -98,7 +100,7 @@ fn spawn_send(
         }
         Err(e) => {
             if let Ok(mut slot) = error_slot.lock() {
-                *slot = Some(format!("送信に失敗しました: {e}"));
+                *slot = Some(format!("送信に失敗しました（{}）: {e}", now_hhmmss()));
             }
             if let Ok(mut slot) = retry_slot.lock() {
                 *slot = Some(FailedSend {
@@ -167,6 +169,20 @@ pub struct AppView {
     send_error: Arc<Mutex<Option<String>>>,
     failed_send: Arc<Mutex<Option<FailedSend>>>,
     current_session: Arc<RwLock<String>>,
+    call: CallManager,
+    log: EventLog,
+    /// Consecutive failed polls since the last successful one.
+    api_failures: u32,
+    /// When the current outage started, if the API is down.
+    api_down_since: Option<Instant>,
+    /// Last poll error (message, HH:MM:SS) for the error display.
+    last_poll_error: Option<(String, String)>,
+    /// How many times the auto-start of `muse-win-harness api` was tried.
+    api_spawn_attempts: u32,
+    /// When the auto-start was last tried (retried at most every 30 s).
+    last_api_spawn: Option<Instant>,
+    /// HH:MM:SS of the last successful poll.
+    api_last_ok: Option<String>,
 }
 
 impl AppView {
@@ -208,6 +224,8 @@ impl AppView {
         input.update(cx, |input, _| {
             input.set_colors(colors.bg, colors.accent, colors.muted)
         });
+        let log = EventLog::new();
+        let call = CallManager::new(log.clone());
         let mut view = Self {
             client,
             input,
@@ -225,6 +243,14 @@ impl AppView {
             send_error,
             failed_send,
             current_session,
+            call,
+            log,
+            api_failures: 0,
+            api_down_since: None,
+            last_poll_error: None,
+            api_spawn_attempts: 0,
+            last_api_spawn: None,
+            api_last_ok: None,
         };
         view.start_polling(cx);
         view
@@ -256,11 +282,14 @@ impl AppView {
     /// Poll /api/status, /api/messages and /api/activity every 2 seconds.
     /// Messages are fetched incrementally: after the first full fetch, only
     /// messages after the last seen message id are requested (`since`).
-    /// If the API is not running, try once to start `muse-win-harness api`.
+    /// If the API is not running, try to start `muse-win-harness api`,
+    /// and keep retrying that (at most every 30 s) until it answers, so a
+    /// later API restart is picked up without relaunching the app.
+    /// Outages are counted and timestamped in the sidebar and the log, so
+    /// the user can tell how long the API has been down and what failed.
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |view, cx| {
-            let mut spawn_attempted = false;
             loop {
                 // Read the session and the diff cursor from the view first.
                 let Ok((session, since)) =
@@ -284,28 +313,72 @@ impl AppView {
                 let _ = view.update(cx, |view, cx| {
                     match status {
                         Ok(status) => {
+                            if view.api_failures > 0 {
+                                view.log.push(format!(
+                                    "APIに再接続しました（{}回失敗のあと）",
+                                    view.api_failures
+                                ));
+                            }
                             view.status = Some(status);
                             view.status_error = None;
+                            view.api_failures = 0;
+                            view.api_down_since = None;
+                            view.last_poll_error = None;
+                            view.api_spawn_attempts = 0;
+                            view.api_last_ok = Some(now_hhmmss());
                         }
                         Err(e) => {
                             view.status = None;
+                            view.api_failures += 1;
+                            let now = now_hhmmss();
+                            if view.api_down_since.is_none() {
+                                view.api_down_since = Some(Instant::now());
+                                view.log.push(format!("APIへの接続が切れました: {e}"));
+                            }
+                            view.last_poll_error = Some((e.to_string(), now.clone()));
                             view.status_error = Some(match &e {
-                                ApiError::Unreachable(_) => {
-                                    "APIに接続できません。`muse-win-harness api` が起動していません。"
-                                        .to_string()
-                                }
-                                other => other.to_string(),
+                                ApiError::Unreachable(_) => format!(
+                                    "APIに接続できません（{}回目・最終確認 {}）。`muse-win-harness api` が起動していません。自動起動を試みています。",
+                                    view.api_failures, now
+                                ),
+                                ApiError::Unauthorized => format!(
+                                    "APIトークンが無効です（最終確認 {}）。トークンファイルを確認してください。",
+                                    now
+                                ),
+                                other => format!("APIエラー（最終確認 {}）: {}", now, other),
                             });
-                            if matches!(e, ApiError::Unreachable(_)) && !spawn_attempted {
-                                spawn_attempted = true;
-                                let client = view.client.clone();
-                                std::thread::spawn(move || {
-                                    if try_spawn_api().is_ok() {
-                                        if wait_for_api(&client, Duration::from_secs(10)) {
-                                            client.refresh_token();
+                            if matches!(e, ApiError::Unreachable(_)) {
+                                let retry_due = view
+                                    .last_api_spawn
+                                    .map(|t| t.elapsed() > Duration::from_secs(30))
+                                    .unwrap_or(true);
+                                if retry_due {
+                                    view.last_api_spawn = Some(Instant::now());
+                                    view.api_spawn_attempts += 1;
+                                    let attempt = view.api_spawn_attempts;
+                                    view.log.push(format!(
+                                        "APIの自動起動を試みます（{attempt}回目）"
+                                    ));
+                                    let client = view.client.clone();
+                                    let log = view.log.clone();
+                                    std::thread::spawn(move || {
+                                        match try_spawn_api() {
+                                            Ok(_) => {
+                                                if wait_for_api(&client, Duration::from_secs(10)) {
+                                                    client.refresh_token();
+                                                    log.push("APIの自動起動に成功しました");
+                                                } else {
+                                                    log.push(
+                                                        "APIの自動起動に失敗しました: 10秒以内に応答がありませんでした",
+                                                    );
+                                                }
+                                            }
+                                            Err(err) => log.push(format!(
+                                                "APIの自動起動に失敗しました: {err}"
+                                            )),
                                         }
-                                    }
-                                });
+                                    });
+                                }
                             }
                         }
                     }
@@ -425,6 +498,32 @@ impl AppView {
             input.set_colors(colors.bg, colors.accent, colors.muted)
         });
         self.save_state();
+        cx.notify();
+    }
+
+    fn on_call_start(&mut self, kind: CallKind, cx: &mut Context<Self>) {
+        if let Err(e) = self.call.start(kind) {
+            self.status_error = Some(e.clone());
+            self.log.push(format!("通話の開始に失敗しました: {e}"));
+        }
+        cx.notify();
+    }
+
+    fn on_call_start_voice(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.on_call_start(CallKind::Voice, cx);
+    }
+
+    fn on_call_start_video(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.on_call_start(CallKind::Video, cx);
+    }
+
+    fn on_call_end(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.call.end();
+        cx.notify();
+    }
+
+    fn on_call_dismiss(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.call.dismiss_error();
         cx.notify();
     }
 
@@ -554,6 +653,7 @@ impl Render for AppView {
         let status = self.status.clone();
         let serve_running = status.as_ref().map(|s| s.serve_running).unwrap_or(false);
         let yolo = status.as_ref().map(|s| s.yolo).unwrap_or(false);
+        let call_state = self.call.state();
 
         // ---- sidebar ----
         let mut sidebar = div()
@@ -572,6 +672,24 @@ impl Render for AppView {
                     .text_color(rgb(t.text))
                     .child("Muse Harness".to_string()),
             )
+            .child(Self::status_row(
+                &t,
+                "API",
+                if self.api_failures == 0 {
+                    match &self.api_last_ok {
+                        Some(ts) => format!("正常（最終確認 {ts}）"),
+                        None => "確認中".to_string(),
+                    }
+                } else {
+                    format!("未接続・再接続中（{}回目）", self.api_failures)
+                }
+                .as_str(),
+                if self.api_failures == 0 {
+                    self.api_last_ok.as_ref().map(|_| true)
+                } else {
+                    Some(false)
+                },
+            ))
             .child(
                 div().flex().flex_col().gap_1().child(match &status {
                     Some(s) => div()
@@ -743,6 +861,120 @@ impl Render for AppView {
                     ThemeMode::Dark => "テーマ: ダーク（ライトにする）",
                 }),
         );
+
+        // ---- call section ----
+        let mut call_block = div().flex().flex_col().gap_2().child(
+            div()
+                .text_sm()
+                .text_color(rgb(t.muted))
+                .child("通話".to_string()),
+        );
+        match call_state.phase {
+            CallPhase::Active => {
+                let kind_label = match call_state.kind {
+                    Some(CallKind::Video) => "ビデオ通話",
+                    _ => "音声通話",
+                };
+                let elapsed = call_state
+                    .elapsed_label()
+                    .map(|e| format!("（{e}）"))
+                    .unwrap_or_default();
+                call_block = call_block
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(t.accent))
+                            .text_color(rgb(t.accent_text))
+                            .child(format!("通話中: {kind_label}{elapsed}")),
+                    )
+                    .child(
+                        div()
+                            .id("call-end")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(t.bad))
+                            .text_color(rgb(t.accent_text))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(Self::on_call_end))
+                            .child("通話を終了"),
+                    );
+            }
+            CallPhase::Ending => {
+                call_block = call_block.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(t.muted))
+                        .child("通話を終了しています…"),
+                );
+            }
+            CallPhase::Failed => {
+                let err = call_state
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "通話が失敗しました".to_string());
+                call_block = call_block
+                    .child(div().text_sm().text_color(rgb(t.bad)).child(err))
+                    .child(
+                        div()
+                            .id("call-dismiss")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .bg(rgb(t.bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(Self::on_call_dismiss))
+                            .child("閉じる"),
+                    );
+            }
+            CallPhase::Idle => {
+                call_block = call_block
+                    .child(
+                        div()
+                            .id("call-start-voice")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(t.accent))
+                            .text_color(rgb(t.accent_text))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(Self::on_call_start_voice))
+                            .child("音声通話を開始"),
+                    )
+                    .child(
+                        div()
+                            .id("call-start-video")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .bg(rgb(t.bg))
+                            .text_color(rgb(t.text))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(Self::on_call_start_video))
+                            .child("ビデオ通話を開始"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(t.muted))
+                            .child("通話中も serve はそのまま使えます。"),
+                    );
+                if let Some(note) = &call_state.note {
+                    call_block = call_block
+                        .child(div().text_sm().text_color(rgb(t.muted)).child(note.clone()));
+                }
+            }
+        }
+        sidebar = sidebar.child(call_block);
 
         // sessions
         let mut session_list = div().flex().flex_col().gap_1().child(
@@ -982,6 +1214,44 @@ impl Render for AppView {
             }
             activity_panel = activity_panel.child(list);
         }
+
+        // ---- event log (newest first, last 30) ----
+        let entries = self.log.snapshot();
+        let mut log_list = div()
+            .id("event-log")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .overflow_y_scroll()
+            .gap_1();
+        if entries.is_empty() {
+            log_list = log_list.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(t.muted))
+                    .child("まだログがありません。"),
+            );
+        } else {
+            for entry in entries.iter().rev().take(30) {
+                log_list = log_list.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(t.text))
+                        .child(format!("{} {}", entry.ts, entry.text)),
+                );
+            }
+        }
+        activity_panel = activity_panel
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .text_lg()
+                    .text_color(rgb(t.text))
+                    .child("ログ".to_string()),
+            )
+            .child(log_list);
 
         div()
             .flex()
