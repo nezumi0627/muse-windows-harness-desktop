@@ -2,7 +2,11 @@
 //! chat column, and activity panel. Flat single-colour design with one
 //! accent colour, system font, native-style lists. Design B (chosen
 //! 2026-12-27): muted left/right chat bubbles — Muse light grey, own
-//! messages white with a border, no blue-filled bubbles.
+//! messages white with a border, no blue-filled bubbles. Clean
+//! subtraction (2026-12-27, research-backed): one status line instead
+//! of six status rows, serve is outline while running, diagnostics
+//! behind a 「詳細」 disclosure, no per-message timestamps, two-line
+//! activity entries, collapsible log.
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,10 +27,12 @@ use crate::eventlog::{EventLog, now_hhmmss};
 use crate::state::{AppState, ThemeMode};
 use crate::text_input::TextInput;
 
-// ---- palette: flat single colour + one accent (design B) ----
+// ---- palette: flat single colour + one accent (design B + clean) ----
 // `bubble_muse` is the Muse bubble's light-grey fill; own messages are
 // white with a border, never a blue fill. `selected_bg` is the selected
-// session row; nothing is tinted with the accent colour.
+// session row; nothing is tinted with the accent colour. `ok` (green)
+// is the status dot only — routine text never uses it; red (`bad`) is
+// failure/warning text only.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub bg: u32,
@@ -264,6 +270,11 @@ pub struct AppView {
     probe_error: Option<String>,
     /// (checked id, exists) from the last existence check.
     exists_result: Option<(String, bool)>,
+    /// The 「詳細」 disclosure (probe + exists check) is open.
+    /// Memory-only: diagnostics are hidden by default.
+    details_open: bool,
+    /// The event-log disclosure is open. Memory-only.
+    log_open: bool,
     activity: Vec<ActivityEntry>,
     yolo_confirm: bool,
     theme: ThemeMode,
@@ -282,8 +293,6 @@ pub struct AppView {
     api_spawn_attempts: u32,
     /// When the auto-start was last tried (retried at most every 30 s).
     last_api_spawn: Option<Instant>,
-    /// HH:MM:SS of the last successful poll.
-    api_last_ok: Option<String>,
     /// Session whose VM history is already merged into `messages`.
     vm_history_for: Option<String>,
     /// The VM history for the current session (filtered), kept so the
@@ -362,19 +371,19 @@ impl AppView {
         };
         let new_title_input = mk_request_input(
             cx,
-            "新規チャットのタイトル（空で自動）",
+            "タイトル",
             |t| SessionRequest::Create(Some(t)),
             session_requests.clone(),
         );
         let rename_input = mk_request_input(
             cx,
-            "選択中のチャットの新しい名前",
+            "新しい名前",
             SessionRequest::Rename,
             session_requests.clone(),
         );
         let exists_input = mk_request_input(
             cx,
-            "チャットUUIDなどを貼り付け",
+            "IDを貼り付け",
             SessionRequest::CheckExists,
             session_requests.clone(),
         );
@@ -412,6 +421,8 @@ impl AppView {
             probe_result: None,
             probe_error: None,
             exists_result: None,
+            details_open: false,
+            log_open: false,
             activity: Vec::new(),
             yolo_confirm: false,
             theme,
@@ -425,7 +436,6 @@ impl AppView {
             last_poll_error: None,
             api_spawn_attempts: 0,
             last_api_spawn: None,
-            api_last_ok: None,
             vm_history_for: None,
             vm_history: Vec::new(),
             vm_history_loading: false,
@@ -626,7 +636,6 @@ impl AppView {
                             view.api_down_since = None;
                             view.last_poll_error = None;
                             view.api_spawn_attempts = 0;
-                            view.api_last_ok = Some(now_hhmmss());
                         }
                         Err(e) => {
                             view.status = None;
@@ -815,6 +824,16 @@ impl AppView {
             input.set_colors(colors.bg, colors.accent, colors.muted)
         });
         self.save_state();
+        cx.notify();
+    }
+
+    fn on_details_toggle(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.details_open = !self.details_open;
+        cx.notify();
+    }
+
+    fn on_log_toggle(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.log_open = !self.log_open;
         cx.notify();
     }
 
@@ -1060,23 +1079,28 @@ impl AppView {
         cx.notify();
     }
 
-    fn status_row(theme: &Theme, label: &str, value: &str, good: Option<bool>) -> gpui::Div {
-        let color = match good {
-            Some(true) => rgb(theme.ok),
-            Some(false) => rgb(theme.bad),
-            None => rgb(theme.muted),
+    /// One status line: a coloured dot and one word. The six status
+    /// rows (API / pairing / VM / serve / YOLO / version) were removed
+    /// by the clean subtraction — serve and YOLO state is shown by
+    /// their own controls, and the rest is not actionable. Green dot =
+    /// connected, red dot = disconnected and retrying, muted dot =
+    /// not checked yet.
+    fn status_line(&self) -> gpui::Div {
+        let t = self.theme();
+        let (dot, text) = if self.status.is_some() {
+            (t.ok, "接続中")
+        } else if self.api_failures == 0 {
+            (t.muted, "確認中")
+        } else {
+            (t.bad, "未接続・再接続中")
         };
         div()
             .flex()
             .flex_row()
-            .justify_between()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(theme.muted))
-                    .child(label.to_string()),
-            )
-            .child(div().text_sm().text_color(color).child(value.to_string()))
+            .items_center()
+            .gap_2()
+            .child(div().w(px(8.)).h(px(8.)).rounded_md().bg(rgb(dot)))
+            .child(div().text_sm().text_color(rgb(t.text)).child(text))
     }
 
     /// One session row, design B: title and message count on the first
@@ -1192,19 +1216,14 @@ impl gpui::Focusable for AppView {
 
 /// One chat message, design B: a muted left/right bubble. Muse's
 /// bubble is light grey with no border; the user's is white with a
-/// border. No blue fill anywhere. The label and time sit above the
-/// bubble in small grey text (the time is omitted when the message
-/// carries none, as VM-history messages may).
+/// border. No blue fill anywhere. The header is the name only — the
+/// per-message timestamp was removed by the clean subtraction (it is
+/// not something the reader acts on).
 fn message_bubble(msg: &ChatMessage, theme: &Theme) -> gpui::Div {
     let is_muse = msg.role == "muse";
     let label = if is_muse { "Muse" } else { "あなた" };
-    let header = if msg.ts.is_empty() {
-        label.to_string()
-    } else {
-        format!("{label}　{}", msg.ts)
-    };
     let mut column = div().flex().flex_col().gap_1().max_w(relative(0.75));
-    column = column.child(div().text_xs().text_color(rgb(theme.muted)).child(header));
+    column = column.child(div().text_xs().text_color(rgb(theme.muted)).child(label));
     let mut bubble = div().flex().flex_col().gap_1().px_3().py_2().rounded_lg();
     if is_muse {
         bubble = bubble.bg(rgb(theme.bubble_muse));
@@ -1293,93 +1312,24 @@ impl Render for AppView {
                             }),
                     ),
             )
-            .child(Self::status_row(
-                &t,
-                "API",
-                if self.api_failures == 0 {
-                    match &self.api_last_ok {
-                        Some(ts) => format!("正常（最終確認 {ts}）"),
-                        None => "確認中".to_string(),
-                    }
-                } else {
-                    format!("未接続・再接続中（{}回目）", self.api_failures)
-                }
-                .as_str(),
-                if self.api_failures == 0 {
-                    self.api_last_ok.as_ref().map(|_| true)
-                } else {
-                    Some(false)
-                },
-            ))
-            .child(
-                div().flex().flex_col().gap_1().child(match &status {
-                    Some(s) => div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(Self::status_row(
-                            &t,
-                            "ペアリング",
-                            if s.paired { "済み" } else { "未完了" },
-                            Some(s.paired),
-                        ))
-                        .child(Self::status_row(
-                            &t,
-                            "VM接続",
-                            if s.vm_connected {
-                                "接続中"
-                            } else {
-                                "未接続"
-                            },
-                            Some(s.vm_connected),
-                        ))
-                        .child(Self::status_row(
-                            &t,
-                            "serve",
-                            if s.serve_running {
-                                "実行中"
-                            } else {
-                                "停止中"
-                            },
-                            None,
-                        ))
-                        .child(Self::status_row(
-                            &t,
-                            "YOLO",
-                            if s.yolo { "有効" } else { "無効" },
-                            if s.yolo { Some(false) } else { Some(true) },
-                        ))
-                        .child(Self::status_row(
-                            &t,
-                            "バージョン",
-                            if s.version.is_empty() {
-                                "-"
-                            } else {
-                                &s.version
-                            },
-                            None,
-                        )),
-                    None => div()
-                        .text_sm()
-                        .text_color(rgb(t.muted))
-                        .child("状態を取得できません"),
-                }),
-            );
+            .child(self.status_line());
 
-        // serve start/stop button: the sidebar's one filled action
-        sidebar = sidebar.child(
-            filled_button(
-                if serve_running {
-                    "serve を停止"
-                } else {
-                    "serve を開始"
-                },
-                if serve_running { t.bad } else { t.accent },
-                &t,
-            )
-            .id("serve-toggle")
-            .on_click(cx.listener(Self::on_serve_toggle)),
-        );
+        // serve start/stop: outline while running, blue-filled only
+        // when stopped. Red is failure-only, so a running serve is
+        // never a red fill.
+        if serve_running {
+            sidebar = sidebar.child(
+                outline_button("serve を停止", &t)
+                    .id("serve-toggle")
+                    .on_click(cx.listener(Self::on_serve_toggle)),
+            );
+        } else {
+            sidebar = sidebar.child(
+                filled_button("serve を開始", t.accent, &t)
+                    .id("serve-toggle")
+                    .on_click(cx.listener(Self::on_serve_toggle)),
+            );
+        }
 
         // YOLO toggle + warning
         sidebar = sidebar.child(
@@ -1599,7 +1549,7 @@ impl Render for AppView {
                         .child(self.new_title_input.clone()),
                 )
                 .child(
-                    outline_button("＋ 新規チャット", &t)
+                    outline_button("＋ 新規", &t)
                         .id("new-session")
                         .on_click(cx.listener(Self::on_new_session)),
                 ),
@@ -1625,81 +1575,101 @@ impl Render for AppView {
                         .on_click(cx.listener(Self::on_rename_session)),
                 ),
         );
-        // Fetch the session list (probe).
-        session_controls = session_controls.child(
-            outline_button(
-                if self.probing {
-                    "一覧を取得中…"
+        sidebar = sidebar.child(session_controls);
+        // Diagnostics (probe + exists check) live behind a 「詳細」
+        // disclosure: they are once-per-debug controls, not daily
+        // ones, so they no longer take prime sidebar space. The open
+        // state is memory-only.
+        let mut details = div().flex().flex_col().gap_1().child(
+            div()
+                .id("details-toggle")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(rgb(t.muted))
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.85))
+                .on_click(cx.listener(Self::on_details_toggle))
+                .child(if self.details_open {
+                    "詳細 ▾".to_string()
                 } else {
-                    "一覧を取得"
-                },
-                &t,
-            )
-            .id("probe-sessions")
-            .on_click(cx.listener(Self::on_probe_sessions)),
+                    "詳細 ▸".to_string()
+                }),
         );
-        if self.probing {
-            session_controls = session_controls.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(t.muted))
-                    .child("一覧APIを探しています…"),
+        if self.details_open {
+            // Fetch the session list (probe).
+            details = details.child(
+                outline_button(
+                    if self.probing {
+                        "一覧を取得中…"
+                    } else {
+                        "一覧を取得"
+                    },
+                    &t,
+                )
+                .id("probe-sessions")
+                .on_click(cx.listener(Self::on_probe_sessions)),
             );
-        }
-        if let Some(err) = &self.probe_error {
-            session_controls =
-                session_controls.child(div().text_sm().text_color(rgb(t.bad)).child(err.clone()));
-        }
-        if let Some(result) = &self.probe_result {
-            if !result
-                .remote_sessions
-                .as_ref()
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
-            {
-                let mut probe_block = div().flex().flex_col().gap_1().child(
+            if self.probing {
+                details = details.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(t.text))
-                        .child("一覧APIは見つからなかった".to_string()),
+                        .text_color(rgb(t.muted))
+                        .child("一覧APIを探しています…"),
                 );
-                for probe in &result.probes {
-                    let line = format!("{} {} → {}", probe.method, probe.path, probe.status);
-                    let line = if probe.summary.is_empty() {
-                        line
-                    } else {
-                        format!("{line}（{}）", probe.summary)
-                    };
-                    probe_block =
-                        probe_block.child(div().text_sm().text_color(rgb(t.muted)).child(line));
-                }
-                if result.cached {
-                    probe_block = probe_block.child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(t.muted))
-                            .child("（キャッシュされた結果です）"),
-                    );
-                }
-                session_controls = session_controls.child(probe_block);
-            } else {
-                let found = result
+            }
+            if let Some(err) = &self.probe_error {
+                details = details.child(div().text_sm().text_color(rgb(t.bad)).child(err.clone()));
+            }
+            if let Some(result) = &self.probe_result {
+                if !result
                     .remote_sessions
                     .as_ref()
-                    .map(|s| s.len())
-                    .unwrap_or(0);
-                let mut line = format!("一覧APIで {found}件見つかりました");
-                if result.cached {
-                    line.push_str("（キャッシュ）");
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+                {
+                    let mut probe_block = div().flex().flex_col().gap_1().child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(t.text))
+                            .child("一覧APIは見つからなかった".to_string()),
+                    );
+                    for probe in &result.probes {
+                        let line = format!("{} {} → {}", probe.method, probe.path, probe.status);
+                        let line = if probe.summary.is_empty() {
+                            line
+                        } else {
+                            format!("{line}（{}）", probe.summary)
+                        };
+                        probe_block =
+                            probe_block.child(div().text_sm().text_color(rgb(t.muted)).child(line));
+                    }
+                    if result.cached {
+                        probe_block = probe_block.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(t.muted))
+                                .child("（キャッシュされた結果です）"),
+                        );
+                    }
+                    details = details.child(probe_block);
+                } else {
+                    let found = result
+                        .remote_sessions
+                        .as_ref()
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                    let mut line = format!("一覧APIで {found}件見つかりました");
+                    if result.cached {
+                        line.push_str("（キャッシュ）");
+                    }
+                    details = details.child(div().text_sm().text_color(rgb(t.text)).child(line));
                 }
-                session_controls =
-                    session_controls.child(div().text_sm().text_color(rgb(t.ok)).child(line));
             }
-        }
-        // Existence check: field + button on one row.
-        session_controls = session_controls
-            .child(section_label(&t, "IDで存在確認"))
-            .child(
+            // Existence check: field + button on one row.
+            details = details.child(section_label(&t, "IDで存在確認")).child(
                 div()
                     .flex()
                     .flex_row()
@@ -1719,33 +1689,34 @@ impl Render for AppView {
                             .on_click(cx.listener(Self::on_check_exists)),
                     ),
             );
-        if let Some((id, exists)) = &self.exists_result {
-            if *exists {
-                let open_id = id.clone();
-                session_controls = session_controls
-                    .child(
+            if let Some((id, exists)) = &self.exists_result {
+                if *exists {
+                    let open_id = id.clone();
+                    details = details
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(t.text))
+                                .child("存在する".to_string()),
+                        )
+                        .child(
+                            outline_button("このセッションを開く", &t)
+                                .id("exists-open")
+                                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                    view.switch_session(&open_id, cx);
+                                })),
+                        );
+                } else {
+                    details = details.child(
                         div()
                             .text_sm()
-                            .text_color(rgb(t.ok))
-                            .child("存在する".to_string()),
-                    )
-                    .child(
-                        outline_button("このセッションを開く", &t)
-                            .id("exists-open")
-                            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                                view.switch_session(&open_id, cx);
-                            })),
+                            .text_color(rgb(t.bad))
+                            .child("存在しない（そのIDでは開けない）".to_string()),
                     );
-            } else {
-                session_controls = session_controls.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(t.bad))
-                        .child("存在しない（そのIDでは開けない）".to_string()),
-                );
+                }
             }
         }
-        sidebar = sidebar.child(session_controls);
+        sidebar = sidebar.child(details);
 
         // error / status message at the bottom of the sidebar
         let error_text = self
@@ -1875,14 +1846,11 @@ impl Render for AppView {
                     .text_color(rgb(t.text))
                     .child("アクティビティ".to_string()),
             );
-        if self.activity.is_empty() {
-            activity_panel = activity_panel.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(t.muted))
-                    .child("まだアクティビティがありません。"),
-            );
-        } else {
+        // Two lines per entry (command, result). No 成功/失敗 words
+        // and no timestamps — a routine success needs neither a word
+        // nor a colour; a failure is the command in red. No empty
+        // state: there is nothing for the user to add here.
+        if !self.activity.is_empty() {
             let mut list = div()
                 .id("activity-list")
                 .flex()
@@ -1901,52 +1869,50 @@ impl Render for AppView {
                         .border_color(rgb(t.border))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(t.text))
-                                        .child(entry.command.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(if entry.ok { rgb(t.ok) } else { rgb(t.bad) })
-                                        .child(if entry.ok { "成功" } else { "失敗" }),
-                                ),
+                                .text_sm()
+                                .text_color(if entry.ok { rgb(t.text) } else { rgb(t.bad) })
+                                .child(entry.command.clone()),
                         )
-                        .child(div().text_sm().text_color(rgb(t.muted)).child(result))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(t.muted))
-                                .child(entry.ts.clone()),
-                        ),
+                        .child(div().text_sm().text_color(rgb(t.muted)).child(result)),
                 );
             }
             activity_panel = activity_panel.child(list);
         }
 
-        // ---- event log (newest first, last 30) ----
-        let entries = self.log.snapshot();
-        let mut log_list = div()
-            .id("event-log")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .overflow_y_scroll()
-            .gap_1();
-        if entries.is_empty() {
-            log_list = log_list.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(t.muted))
-                    .child("まだログがありません。"),
-            );
-        } else {
-            for entry in entries.iter().rev().take(30) {
+        // ---- event log (newest first, last 30): a 「ログ ▸」
+        // disclosure. Timestamps stay inside the log, where they mean
+        // something; the empty state is gone (there is nothing for
+        // the user to add here).
+        let mut log_block = div().flex().flex_col().gap_1().child(
+            div()
+                .id("log-toggle")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(t.border))
+                .text_sm()
+                .text_color(rgb(t.muted))
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.85))
+                .on_click(cx.listener(Self::on_log_toggle))
+                .child(if self.log_open {
+                    "ログ ▾".to_string()
+                } else {
+                    "ログ ▸".to_string()
+                }),
+        );
+        if self.log_open {
+            let mut log_list = div()
+                .id("event-log")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .overflow_y_scroll()
+                .gap_1();
+            for entry in self.log.snapshot().iter().rev().take(30) {
                 log_list = log_list.child(
                     div()
                         .flex()
@@ -1966,18 +1932,9 @@ impl Render for AppView {
                         ),
                 );
             }
+            log_block = log_block.child(log_list);
         }
-        activity_panel = activity_panel
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(rgb(t.border))
-                    .text_lg()
-                    .text_color(rgb(t.text))
-                    .child("ログ".to_string()),
-            )
-            .child(log_list);
+        activity_panel = activity_panel.child(log_block);
 
         div()
             .flex()
