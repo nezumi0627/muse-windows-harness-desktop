@@ -110,6 +110,76 @@ fn api_client_against_mock() {
     assert!(!client.serve_stop().expect("serve_stop"));
     assert!(!client.status().unwrap().serve_running);
 
+    // Sessions (v0.5.0 endpoints).
+    let sessions = client.list_sessions().expect("list_sessions");
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].id, "main");
+    assert_eq!(sessions[0].title, "メイン");
+    assert_eq!(sessions[0].source, "main");
+    assert_eq!(sessions[0].message_count, 2);
+    assert_eq!(sessions[1].id, "chat-1");
+    assert_eq!(sessions[1].source, "local");
+
+    // Create without a title: the harness generates one.
+    let created = client.create_session(None).expect("create_session");
+    assert_eq!(created.id, "chat-2");
+    assert_eq!(created.source, "local");
+    assert!(!created.title.is_empty());
+    assert_eq!(client.list_sessions().unwrap().len(), 3);
+
+    // Create with a title.
+    let named = client
+        .create_session(Some("名前つきチャット"))
+        .expect("create_session with title");
+    assert_eq!(named.title, "名前つきチャット");
+    assert_eq!(client.list_sessions().unwrap().len(), 4);
+
+    // Rename.
+    let renamed = client
+        .rename_session(&named.id, "新しい名前")
+        .expect("rename_session");
+    assert_eq!(renamed.id, named.id);
+    assert_eq!(renamed.title, "新しい名前");
+    let after_rename = client.list_sessions().unwrap();
+    assert_eq!(
+        after_rename
+            .iter()
+            .find(|s| s.id == named.id)
+            .expect("renamed session in list")
+            .title,
+        "新しい名前"
+    );
+
+    // Rename of an unknown session -> HTTP error.
+    assert!(client.rename_session("no-such-session", "x").is_err());
+
+    // Existence check.
+    assert!(client.session_exists("main").expect("exists main"));
+    assert!(
+        !client
+            .session_exists("no-such-session")
+            .expect("exists missing")
+    );
+
+    // Probe: finds the remote sessions via GET /api/sessions.
+    let probe = client.probe_sessions(None).expect("probe_sessions");
+    assert_eq!(probe.probes.len(), 2);
+    assert!(probe.probes[0].ok);
+    assert_eq!(probe.probes[0].status, 200);
+    assert!(!probe.probes[1].ok);
+    assert_eq!(probe.probes[1].status, 404);
+    assert!(!probe.cached);
+    let remote = probe.remote_sessions.expect("probe remote_sessions");
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0].id, "remote-1");
+    assert_eq!(remote[0].source, "remote");
+
+    // Probe with the current session id: same shape.
+    let probe2 = client
+        .probe_sessions(Some("main"))
+        .expect("probe_sessions with session");
+    assert_eq!(probe2.probes.len(), 2);
+
     // Wrong token -> Unauthorized (401).
     unsafe {
         std::env::set_var("MUSE_HARNESS_TOKEN", "wrong-token");

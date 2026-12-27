@@ -43,6 +43,77 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub message_count: u64,
+    #[serde(default)]
+    pub last_ts: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SessionsResponse {
+    #[serde(default)]
+    sessions: Vec<SessionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CreateSessionRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RenameSessionRequest {
+    title: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExistsResponse {
+    #[serde(default)]
+    #[allow(dead_code)]
+    id: String,
+    #[serde(default)]
+    exists: bool,
+}
+
+/// One attempt of `POST /api/sessions/probe`: a candidate list endpoint.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionProbe {
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProbeResult {
+    #[serde(default)]
+    pub probes: Vec<SessionProbe>,
+    #[serde(default)]
+    pub remote_sessions: Option<Vec<SessionInfo>>,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ProbeRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)]
 pub struct ActivityEntry {
     #[serde(default)]
@@ -304,6 +375,54 @@ impl ApiClient {
     pub fn activity(&self) -> Result<Vec<ActivityEntry>, ApiError> {
         let resp = self.get("/api/activity")?;
         Ok(Self::parse::<ActivityResponse>(resp)?.entries)
+    }
+
+    /// List sessions known to the harness (`GET /api/sessions`, v0.5.0).
+    pub fn list_sessions(&self) -> Result<Vec<SessionInfo>, ApiError> {
+        let resp = self.get("/api/sessions")?;
+        Ok(Self::parse::<SessionsResponse>(resp)?.sessions)
+    }
+
+    /// Create a session (`POST /api/sessions`, v0.5.0). `title` may be
+    /// `None` to let the harness generate one.
+    pub fn create_session(&self, title: Option<&str>) -> Result<SessionInfo, ApiError> {
+        let resp = self.post_json(
+            "/api/sessions",
+            &CreateSessionRequest {
+                title: title.map(|t| t.to_string()),
+            },
+        )?;
+        Self::parse(resp)
+    }
+
+    /// Rename a session (`POST /api/sessions/{id}/rename`, v0.5.0).
+    pub fn rename_session(&self, id: &str, title: &str) -> Result<SessionInfo, ApiError> {
+        let resp = self.post_json(
+            &format!("/api/sessions/{}/rename", url_encode(id)),
+            &RenameSessionRequest {
+                title: title.to_string(),
+            },
+        )?;
+        Self::parse(resp)
+    }
+
+    /// Check whether a session id exists (`GET /api/sessions/{id}/exists`,
+    /// v0.5.0).
+    pub fn session_exists(&self, id: &str) -> Result<bool, ApiError> {
+        let resp = self.get(&format!("/api/sessions/{}/exists", url_encode(id)))?;
+        Ok(Self::parse::<ExistsResponse>(resp)?.exists)
+    }
+
+    /// Probe for a session-list endpoint (`POST /api/sessions/probe`,
+    /// v0.5.0). `session_id` is the current session, if any.
+    pub fn probe_sessions(&self, session_id: Option<&str>) -> Result<ProbeResult, ApiError> {
+        let resp = self.post_json(
+            "/api/sessions/probe",
+            &ProbeRequest {
+                session_id: session_id.map(|s| s.to_string()),
+            },
+        )?;
+        Self::parse(resp)
     }
 }
 

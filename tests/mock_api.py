@@ -11,7 +11,21 @@ from urllib.parse import urlparse, parse_qs
 
 TOKEN = "test-token"
 
-STATE = {"serve_running": False, "yolo": False}
+STATE = {
+    "serve_running": False,
+    "yolo": False,
+    "sessions": [
+        {"id": "main", "title": "メイン", "source": "main", "message_count": 2,
+         "last_ts": "2026-12-27T03:00:01+09:00"},
+        {"id": "chat-1", "title": "テストチャット", "source": "local", "message_count": 0,
+         "last_ts": ""},
+    ],
+    "next_chat": 2,
+    "remote_sessions": [
+        {"id": "remote-1", "title": "取得済みチャット", "source": "remote",
+         "message_count": 3, "last_ts": "2026-12-27T03:00:00+09:00"},
+    ],
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -82,6 +96,12 @@ class Handler(BaseHTTPRequestHandler):
                 {"ts": "2026-12-27T03:00:00+09:00", "command": "file.read", "result": "ok", "ok": True},
                 {"ts": "2026-12-27T03:00:01+09:00", "command": "shell.run", "result": "boom", "ok": False},
             ]})
+        elif parsed.path == "/api/sessions":
+            self._send_json(200, {"sessions": STATE["sessions"]})
+        elif parsed.path.startswith("/api/sessions/") and parsed.path.endswith("/exists"):
+            session_id = parsed.path[len("/api/sessions/"):-len("/exists")]
+            exists = any(s["id"] == session_id for s in STATE["sessions"])
+            self._send_json(200, {"id": session_id, "exists": exists})
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -93,6 +113,37 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/chat":
             assert "message" in body and "session" in body
             self._send_json(200, {"message_id": "m3", "session_id": body["session"]})
+        elif parsed.path == "/api/sessions":
+            number = STATE["next_chat"]
+            STATE["next_chat"] += 1
+            session = {
+                "id": f"chat-{number}",
+                "title": body.get("title") or f"チャット {number}",
+                "source": "local",
+                "message_count": 0,
+                "last_ts": "",
+            }
+            STATE["sessions"].append(session)
+            self._send_json(200, session)
+        elif parsed.path.startswith("/api/sessions/") and parsed.path.endswith("/rename"):
+            session_id = parsed.path[len("/api/sessions/"):-len("/rename")]
+            for session in STATE["sessions"]:
+                if session["id"] == session_id:
+                    session["title"] = body.get("title", session["title"])
+                    self._send_json(200, {"id": session["id"], "title": session["title"]})
+                    return
+            self._send_json(404, {"error": "session not found"})
+        elif parsed.path == "/api/sessions/probe":
+            self._send_json(200, {
+                "probes": [
+                    {"method": "GET", "path": "/api/sessions", "status": 200,
+                     "ok": True, "summary": "一覧APIあり"},
+                    {"method": "GET", "path": "/api/side-chats", "status": 404,
+                     "ok": False, "summary": "見つからず"},
+                ],
+                "remote_sessions": STATE["remote_sessions"],
+                "cached": False,
+            })
         elif parsed.path == "/api/serve/start":
             STATE["serve_running"] = True
             if "yolo" in body:
