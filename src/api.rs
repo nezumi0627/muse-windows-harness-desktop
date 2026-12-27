@@ -250,7 +250,11 @@ impl ApiClient {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        // Do not turn error statuses into ureq errors: parse() reads the
+        // body and reports it, so a 500 from the API shows its actual
+        // {"error": ...} instead of a generic "request failed" message.
         let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(10)))
             .build()
             .into();
