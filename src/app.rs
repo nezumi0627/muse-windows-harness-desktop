@@ -1,14 +1,18 @@
 //! Main application view: sidebar (status / serve / YOLO / sessions),
 //! chat column, and activity panel. Flat single-colour design with one
-//! accent colour, system font, native-style lists.
+//! accent colour, system font, native-style lists. Design B (chosen
+//! 2026-12-27): muted left/right chat bubbles — Muse light grey, own
+//! messages white with a border, no blue-filled bubbles.
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Entity, Focusable, MouseButton, Pixels, Render, ScrollHandle, Window, div,
-    prelude::*, px, rgb,
+    ClickEvent, Context, Entity, Focusable, MouseButton, Pixels, Render, ScrollHandle, Stateful,
+    Window, actions, div, prelude::*, px, relative, rgb,
 };
+
+actions!(app, [FocusChatInput]);
 
 use crate::api::{
     ActivityEntry, ApiClient, ApiError, ChatMessage, ProbeResult, SessionInfo, Status,
@@ -19,7 +23,10 @@ use crate::eventlog::{EventLog, now_hhmmss};
 use crate::state::{AppState, ThemeMode};
 use crate::text_input::TextInput;
 
-// ---- palette: flat single colour + one accent ----
+// ---- palette: flat single colour + one accent (design B) ----
+// `bubble_muse` is the Muse bubble's light-grey fill; own messages are
+// white with a border, never a blue fill. `selected_bg` is the selected
+// session row; nothing is tinted with the accent colour.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub bg: u32,
@@ -33,13 +40,14 @@ pub struct Theme {
     pub bad: u32,
     pub warn_bg: u32,
     pub warn_border: u32,
-    pub muse_bg: u32,
+    pub bubble_muse: u32,
+    pub selected_bg: u32,
 }
 
 const LIGHT_THEME: Theme = Theme {
     bg: 0xffffff,
-    panel: 0xf5f5f5,
-    border: 0xd9d9d9,
+    panel: 0xffffff,
+    border: 0xe3e3e3,
     text: 0x1a1a1a,
     muted: 0x666666,
     accent: 0x2563eb,
@@ -48,13 +56,14 @@ const LIGHT_THEME: Theme = Theme {
     bad: 0xc0392b,
     warn_bg: 0xfdf3d7,
     warn_border: 0xd9a406,
-    muse_bg: 0xeef4ff,
+    bubble_muse: 0xf5f5f5,
+    selected_bg: 0xf0f0f0,
 };
 
 const DARK_THEME: Theme = Theme {
     bg: 0x1e1e1e,
     panel: 0x252526,
-    border: 0x3d3d3d,
+    border: 0x333333,
     text: 0xe8e8e8,
     muted: 0x9e9e9e,
     accent: 0x3b82f6,
@@ -63,7 +72,8 @@ const DARK_THEME: Theme = Theme {
     bad: 0xf85149,
     warn_bg: 0x3d2f04,
     warn_border: 0xd9a406,
-    muse_bg: 0x1f2c47,
+    bubble_muse: 0x2a2a2a,
+    selected_bg: 0x2a2a2a,
 };
 
 fn theme_colors(mode: ThemeMode) -> Theme {
@@ -74,11 +84,54 @@ fn theme_colors(mode: ThemeMode) -> Theme {
 }
 
 /// A send that failed, kept so the user can retry it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FailedSend {
     pub text: String,
     pub session: String,
 }
+
+/// Keep only the VM-history messages that belong to `session`.
+///
+/// The daemon answers `GET /chat/history` with `channel: "all"`, so the
+/// window may hold every chat's events. When events carry a
+/// `session_id`, only that chat's messages are kept; untagged events
+/// are kept for the main chat only (the main chat's real id is not
+/// known to the desktop, so untagged is the only signal it has).
+/// When no event carries a session id at all, the window is taken as
+/// the current chat's history and everything is kept.
+fn filter_vm_history(messages: Vec<ChatMessage>, session: &str) -> Vec<ChatMessage> {
+    let tagged = messages.iter().any(|m| m.session_id.is_some());
+    if !tagged {
+        return messages;
+    }
+    messages
+        .into_iter()
+        .filter(|m| match &m.session_id {
+            Some(id) => id == session,
+            None => session == MAIN_SESSION_ID,
+        })
+        .collect()
+}
+
+/// Merge VM history into the messages already shown, oldest first.
+///
+/// The VM window comes first (it is the past); local messages this API
+/// saw but the window does not hold follow in their order. A message
+/// present in both keeps the VM copy. `ts` may be empty for VM
+/// messages; ordering is by position, never by timestamp.
+fn merge_vm_history(existing: Vec<ChatMessage>, vm: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut merged = vm;
+    for message in existing {
+        if !merged.iter().any(|m| m.id == message.id) {
+            merged.push(message);
+        }
+    }
+    merged
+}
+
+/// The local alias for the main chat. The VM takes no `session_id` for
+/// it, and the desktop's local history keys it as "main".
+const MAIN_SESSION_ID: &str = "main";
 
 /// Send `text` to `session` on a worker thread. On success both shared
 /// slots are cleared; on failure the error slot is set and the message is
@@ -231,6 +284,17 @@ pub struct AppView {
     last_api_spawn: Option<Instant>,
     /// HH:MM:SS of the last successful poll.
     api_last_ok: Option<String>,
+    /// Session whose VM history is already merged into `messages`.
+    vm_history_for: Option<String>,
+    /// The VM history for the current session (filtered), kept so the
+    /// poll's full-list replace cannot wipe it: it is merged back in
+    /// after every poll fetch.
+    vm_history: Vec<ChatMessage>,
+    /// A VM-history fetch is in flight.
+    vm_history_loading: bool,
+    /// The failed send last written to state.json (avoids rewriting it
+    /// on every poll tick when nothing changed).
+    saved_failed_send: Option<FailedSend>,
 }
 
 impl AppView {
@@ -316,6 +380,17 @@ impl AppView {
         );
         let log = EventLog::new();
         let call = CallManager::new(log.clone());
+        // A failed send from the previous run survives in state.json;
+        // restore it so "再送する" is still offered after a restart.
+        let saved_failed_send = saved.failed_send.clone().map(|f| FailedSend {
+            text: f.text,
+            session: f.session,
+        });
+        if let Some(failed) = saved_failed_send.clone()
+            && let Ok(mut slot) = failed_send.lock()
+        {
+            *slot = Some(failed);
+        }
         let mut view = Self {
             client,
             input,
@@ -351,8 +426,13 @@ impl AppView {
             api_spawn_attempts: 0,
             last_api_spawn: None,
             api_last_ok: None,
+            vm_history_for: None,
+            vm_history: Vec::new(),
+            vm_history_loading: false,
+            saved_failed_send,
         };
         view.start_polling(cx);
+        view.refresh_vm_history(cx);
         view
     }
 
@@ -365,51 +445,135 @@ impl AppView {
         theme_colors(self.theme)
     }
 
-    /// Persist sessions / current session / theme for the next run.
+    /// Persist sessions / current session / theme / failed send for the
+    /// next run.
     fn save_state(&self) {
+        let failed_send = self
+            .failed_send
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|f| crate::state::FailedSendState {
+                text: f.text,
+                session: f.session,
+            });
         AppState {
             theme: self.theme,
             sessions: self.sessions.clone(),
             current_session: self.session.clone(),
+            failed_send,
         }
         .save();
+    }
+
+    /// Fetch the VM's own history once for the current session and merge
+    /// it into the messages shown. Best-effort: a failure only lands in
+    /// the log and the local history stays as-is. Called on open and on
+    /// every session switch; the poll loop retries it while the API is
+    /// up and it has not loaded yet.
+    fn refresh_vm_history(&mut self, cx: &mut Context<Self>) {
+        if self.vm_history_loading || self.vm_history_for.as_deref() == Some(&self.session) {
+            return;
+        }
+        self.vm_history_loading = true;
+        let client = self.client.clone();
+        let session = self.session.clone();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.vm_history(20) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.vm_history_loading = false;
+                match result {
+                    Ok(history) => {
+                        // Drop the result if the user switched sessions
+                        // mid-flight.
+                        if session != view.session {
+                            return;
+                        }
+                        let was_at_bottom = view.is_chat_at_bottom();
+                        let had_messages = !view.messages.is_empty();
+                        let kept = filter_vm_history(history.messages, &session);
+                        let before = view.messages.len();
+                        let merged =
+                            merge_vm_history(std::mem::take(&mut view.messages), kept.clone());
+                        view.vm_history = kept;
+                        let added = merged.len() - before;
+                        view.messages = merged;
+                        view.last_message_id = view.messages.last().map(|m| m.id.clone());
+                        view.vm_history_for = Some(session);
+                        if added > 0 && (was_at_bottom || !had_messages) {
+                            view.chat_scroll.scroll_to_bottom();
+                        }
+                    }
+                    Err(e) => {
+                        view.log.push(format!("VM履歴を取得できませんでした: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Focus the chat input (Ctrl+K).
+    fn on_focus_chat_input(
+        &mut self,
+        _: &FocusChatInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.input_focus_handle(cx), cx);
+        cx.notify();
     }
 
     fn is_chat_at_bottom(&self) -> bool {
         is_near_bottom(self.chat_scroll.offset().y, self.chat_scroll.max_offset().y)
     }
 
-    /// Poll /api/status, /api/messages and /api/activity every 2 seconds.
-    /// Messages are fetched incrementally: after the first full fetch, only
-    /// messages after the last seen message id are requested (`since`).
-    /// If the API is not running, try to start `muse-win-harness api`,
-    /// and keep retrying that (at most every 30 s) until it answers, so a
-    /// later API restart is picked up without relaunching the app.
-    /// Outages are counted and timestamped in the sidebar and the log, so
-    /// the user can tell how long the API has been down and what failed.
+    /// Poll the API: a fast tick (500 ms) drains sidebar requests queued
+    /// with Enter, so they no longer wait up to a full poll; every 4th
+    /// tick (2 s) also fetches /api/status, /api/messages and
+    /// /api/activity. Messages are fetched incrementally: after the
+    /// first full fetch, only messages after the last seen message id
+    /// are requested (`since`). If the API is not running, try to start
+    /// `muse-win-harness api`, and keep retrying that (at most every
+    /// 30 s) until it answers, so a later API restart is picked up
+    /// without relaunching the app. Outages are counted and timestamped
+    /// in the sidebar and the log, so the user can tell how long the
+    /// API has been down and what failed.
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |view, cx| {
+            let mut tick: u32 = 0;
             loop {
+                tick = tick.wrapping_add(1);
+                let full_fetch = tick % 4 == 1;
                 // Read the session and the diff cursor from the view first.
                 let Ok((session, since)) =
                     view.update(cx, |view, _| (view.session.clone(), view.last_message_id.clone()))
                 else {
                     break;
                 };
-                let (status, messages, activity, session_infos) = {
-                    let client = client.clone();
-                    let session = session.clone();
-                    let since = since.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let status = client.status();
-                            let messages = client.messages(&session, since.as_deref());
-                            let activity = client.activity();
-                            let session_infos = client.list_sessions();
-                            (status, messages, activity, session_infos)
-                        })
-                        .await
+                let fetched = if full_fetch {
+                    let (status, messages, activity, session_infos) = {
+                        let client = client.clone();
+                        let session = session.clone();
+                        let since = since.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let status = client.status();
+                                let messages = client.messages(&session, since.as_deref());
+                                let activity = client.activity();
+                                let session_infos = client.list_sessions();
+                                (status, messages, activity, session_infos)
+                            })
+                            .await
+                    };
+                    Some((session, since, status, messages, activity, session_infos))
+                } else {
+                    None
                 };
                 let _ = view.update(cx, |view, cx| {
                     // Requests queued by Enter in the sidebar fields.
@@ -422,6 +586,29 @@ impl AppView {
                     for req in queued {
                         view.handle_session_request(req, cx);
                     }
+                    // Persist a failed send (or its clearing after a
+                    // successful retry) without rewriting state on
+                    // every tick.
+                    let current_failed = view
+                        .failed_send
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone());
+                    if current_failed != view.saved_failed_send {
+                        view.saved_failed_send = current_failed;
+                        view.save_state();
+                    }
+                    // Retry the VM-history load while the API is up and
+                    // it has not loaded yet for this session.
+                    if view.vm_history_for.as_deref() != Some(&view.session) {
+                        view.refresh_vm_history(cx);
+                    }
+                    let Some((session, since, status, messages, activity, session_infos)) =
+                        fetched
+                    else {
+                        cx.notify();
+                        return;
+                    };
                     if let Ok(infos) = session_infos {
                         view.session_infos = infos;
                     }
@@ -503,6 +690,13 @@ impl AppView {
                             let had_messages = !view.messages.is_empty();
                             let added =
                                 merge_messages(&mut view.messages, fetched, since.is_some());
+                            // The poll's full-list answer replaces the
+                            // list; merge the VM history back in front
+                            // so it is not wiped by the first poll.
+                            view.messages = merge_vm_history(
+                                std::mem::take(&mut view.messages),
+                                view.vm_history.clone(),
+                            );
                             view.last_message_id =
                                 view.messages.last().map(|m| m.id.clone());
                             if added && (was_at_bottom || !had_messages) {
@@ -516,7 +710,7 @@ impl AppView {
                     cx.notify();
                 });
                 cx.background_executor()
-                    .timer(Duration::from_secs(2))
+                    .timer(Duration::from_millis(500))
                     .await;
             }
         })
@@ -853,6 +1047,8 @@ impl AppView {
         self.session = id.to_string();
         self.messages.clear();
         self.last_message_id = None;
+        self.vm_history_for = None;
+        self.vm_history.clear();
         if !self.sessions.contains(&id.to_string()) {
             self.sessions.push(id.to_string());
         }
@@ -860,6 +1056,7 @@ impl AppView {
             *current = id.to_string();
         }
         self.save_state();
+        self.refresh_vm_history(cx);
         cx.notify();
     }
 
@@ -873,9 +1070,118 @@ impl AppView {
             .flex()
             .flex_row()
             .justify_between()
-            .child(div().text_color(rgb(theme.muted)).child(label.to_string()))
-            .child(div().text_color(color).child(value.to_string()))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(theme.muted))
+                    .child(label.to_string()),
+            )
+            .child(div().text_sm().text_color(color).child(value.to_string()))
     }
+
+    /// One session row, design B: title and message count on the first
+    /// line, the source (except main, where title and source would
+    /// repeat) in small grey text below. The selected row is a light
+    /// grey fill; the selected title is not bolded, so selecting never
+    /// shifts the layout. `element_id` must be unique across the list.
+    fn session_row(
+        &self,
+        cx: &mut Context<Self>,
+        element_id: String,
+        id: &str,
+        title: &str,
+        message_count: u64,
+        source: &str,
+    ) -> Stateful<gpui::Div> {
+        let t = self.theme();
+        let active = id == self.session;
+        let id_clone = id.to_string();
+        let mut row = div()
+            .id(element_id)
+            .flex()
+            .flex_col()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(if active {
+                rgb(t.selected_bg)
+            } else {
+                rgb(t.panel)
+            })
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(t.selected_bg)))
+            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.switch_session(&id_clone, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(t.text))
+                            .child(title.to_string()),
+                    )
+                    .child(if message_count > 0 {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(t.muted))
+                            .child(format!("{message_count}件"))
+                    } else {
+                        div()
+                    }),
+            );
+        if source != "main" {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(t.muted))
+                    .child(source_badge(source).to_string()),
+            );
+        }
+        row
+    }
+}
+
+/// Small grey section heading for the sidebar and the activity panel.
+fn section_label(theme: &Theme, text: &str) -> gpui::Div {
+    div()
+        .text_sm()
+        .text_color(rgb(theme.muted))
+        .child(text.to_string())
+}
+
+/// An outline button: border + background, no fill. Everything except
+/// the column's one filled primary action uses this.
+fn outline_button(label: &str, theme: &Theme) -> gpui::Div {
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme.border))
+        .bg(rgb(theme.bg))
+        .text_color(rgb(theme.text))
+        .cursor_pointer()
+        .hover(|style| style.opacity(0.85))
+        .child(label.to_string())
+}
+
+/// The one filled primary action of a column (serve / send).
+fn filled_button(label: &str, bg: u32, theme: &Theme) -> gpui::Div {
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(bg))
+        .text_color(rgb(theme.accent_text))
+        .cursor_pointer()
+        .hover(|style| style.opacity(0.85))
+        .child(label.to_string())
 }
 
 impl gpui::Focusable for AppView {
@@ -884,45 +1190,30 @@ impl gpui::Focusable for AppView {
     }
 }
 
+/// One chat message, design B: a muted left/right bubble. Muse's
+/// bubble is light grey with no border; the user's is white with a
+/// border. No blue fill anywhere. The label and time sit above the
+/// bubble in small grey text (the time is omitted when the message
+/// carries none, as VM-history messages may).
 fn message_bubble(msg: &ChatMessage, theme: &Theme) -> gpui::Div {
     let is_muse = msg.role == "muse";
     let label = if is_muse { "Muse" } else { "あなた" };
-    let mut bubble = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme.border));
-    if is_muse {
-        bubble = bubble.bg(rgb(theme.muse_bg));
+    let header = if msg.ts.is_empty() {
+        label.to_string()
     } else {
-        bubble = bubble.bg(rgb(theme.bg));
+        format!("{label}　{}", msg.ts)
+    };
+    let mut column = div().flex().flex_col().gap_1().max_w(relative(0.75));
+    column = column.child(div().text_xs().text_color(rgb(theme.muted)).child(header));
+    let mut bubble = div().flex().flex_col().gap_1().px_3().py_2().rounded_lg();
+    if is_muse {
+        bubble = bubble.bg(rgb(theme.bubble_muse));
+    } else {
+        bubble = bubble
+            .bg(rgb(theme.bg))
+            .border_1()
+            .border_color(rgb(theme.border));
     }
-    bubble = bubble.child(
-        div()
-            .flex()
-            .flex_row()
-            .justify_between()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(if is_muse {
-                        rgb(theme.accent)
-                    } else {
-                        rgb(theme.muted)
-                    })
-                    .child(label.to_string()),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(theme.muted))
-                    .child(msg.ts.clone()),
-            ),
-    );
     for line in msg.text.lines() {
         bubble = bubble.child(
             div()
@@ -939,7 +1230,15 @@ fn message_bubble(msg: &ChatMessage, theme: &Theme) -> gpui::Div {
                 .child("(空のメッセージ)"),
         );
     }
-    bubble
+    column = column.child(bubble);
+    let mut row = div().flex().flex_row();
+    if is_muse {
+        row = row.justify_start();
+    } else {
+        row = row.justify_end();
+        column = column.items_end();
+    }
+    row.child(column)
 }
 
 impl Render for AppView {
@@ -950,7 +1249,7 @@ impl Render for AppView {
         let yolo = status.as_ref().map(|s| s.yolo).unwrap_or(false);
         let call_state = self.call.state();
 
-        // ---- sidebar ----
+        // ---- sidebar (compact: everything fits in 700 px) ----
         let mut sidebar = div()
             .id("sidebar")
             .flex()
@@ -962,12 +1261,37 @@ impl Render for AppView {
             .border_r_1()
             .border_color(rgb(t.border))
             .p_3()
-            .gap_3()
+            .gap_1()
             .child(
                 div()
-                    .text_lg()
-                    .text_color(rgb(t.text))
-                    .child("Muse Harness".to_string()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_lg()
+                            .text_color(rgb(t.text))
+                            .child("Muse Harness".to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("theme-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .bg(rgb(t.bg))
+                            .text_color(rgb(t.text))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(Self::on_theme_toggle))
+                            .child(match self.theme {
+                                ThemeMode::Light => "ダーク",
+                                ThemeMode::Dark => "ライト",
+                            }),
+                    ),
             )
             .child(Self::status_row(
                 &t,
@@ -1042,27 +1366,19 @@ impl Render for AppView {
                 }),
             );
 
-        // serve start/stop button
+        // serve start/stop button: the sidebar's one filled action
         sidebar = sidebar.child(
-            div()
-                .id("serve-toggle")
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(if serve_running {
-                    rgb(t.bad)
-                } else {
-                    rgb(t.accent)
-                })
-                .text_color(rgb(t.accent_text))
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.85))
-                .on_click(cx.listener(Self::on_serve_toggle))
-                .child(if serve_running {
+            filled_button(
+                if serve_running {
                     "serve を停止"
                 } else {
                     "serve を開始"
-                }),
+                },
+                if serve_running { t.bad } else { t.accent },
+                &t,
+            )
+            .id("serve-toggle")
+            .on_click(cx.listener(Self::on_serve_toggle)),
         );
 
         // YOLO toggle + warning
@@ -1111,53 +1427,18 @@ impl Render for AppView {
                             .flex_row()
                             .gap_2()
                             .child(
-                                div()
+                                filled_button("有効にする", t.bad, &t)
                                     .id("yolo-confirm")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(t.bad))
-                                    .text_color(rgb(t.accent_text))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(Self::on_yolo_confirm))
-                                    .child("有効にする"),
+                                    .on_click(cx.listener(Self::on_yolo_confirm)),
                             )
                             .child(
-                                div()
+                                outline_button("キャンセル", &t)
                                     .id("yolo-cancel")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(t.border))
-                                    .bg(rgb(t.bg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(Self::on_yolo_cancel))
-                                    .child("キャンセル"),
+                                    .on_click(cx.listener(Self::on_yolo_cancel)),
                             ),
                     ),
             );
         }
-
-        // theme toggle
-        sidebar = sidebar.child(
-            div()
-                .id("theme-toggle")
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(t.border))
-                .bg(rgb(t.bg))
-                .text_color(rgb(t.text))
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.85))
-                .on_click(cx.listener(Self::on_theme_toggle))
-                .child(match self.theme {
-                    ThemeMode::Light => "テーマ: ライト（ダークにする）",
-                    ThemeMode::Dark => "テーマ: ダーク（ライトにする）",
-                }),
-        );
 
         // ---- call section ----
         let mut call_block = div().flex().flex_col().gap_2().child(
@@ -1177,27 +1458,14 @@ impl Render for AppView {
                     .map(|e| format!("（{e}）"))
                     .unwrap_or_default();
                 call_block = call_block
+                    .child(outline_button(
+                        &format!("通話中: {kind_label}{elapsed}"),
+                        &t,
+                    ))
                     .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(t.accent))
-                            .text_color(rgb(t.accent_text))
-                            .child(format!("通話中: {kind_label}{elapsed}")),
-                    )
-                    .child(
-                        div()
+                        filled_button("通話を終了", t.bad, &t)
                             .id("call-end")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(t.bad))
-                            .text_color(rgb(t.accent_text))
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.85))
-                            .on_click(cx.listener(Self::on_call_end))
-                            .child("通話を終了"),
+                            .on_click(cx.listener(Self::on_call_end)),
                     );
             }
             CallPhase::Ending => {
@@ -1230,41 +1498,24 @@ impl Render for AppView {
                     );
             }
             CallPhase::Idle => {
-                call_block = call_block
-                    .child(
-                        div()
-                            .id("call-start-voice")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(t.accent))
-                            .text_color(rgb(t.accent_text))
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.85))
-                            .on_click(cx.listener(Self::on_call_start_voice))
-                            .child("音声通話を開始"),
-                    )
-                    .child(
-                        div()
-                            .id("call-start-video")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(t.border))
-                            .bg(rgb(t.bg))
-                            .text_color(rgb(t.text))
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.85))
-                            .on_click(cx.listener(Self::on_call_start_video))
-                            .child("ビデオ通話を開始"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(t.muted))
-                            .child("通話中も serve はそのまま使えます。"),
-                    );
+                call_block = call_block.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            outline_button("音声通話", &t)
+                                .id("call-start-voice")
+                                .flex_1()
+                                .on_click(cx.listener(Self::on_call_start_voice)),
+                        )
+                        .child(
+                            outline_button("ビデオ通話", &t)
+                                .id("call-start-video")
+                                .flex_1()
+                                .on_click(cx.listener(Self::on_call_start_video)),
+                        ),
+                );
                 if let Some(note) = &call_state.note {
                     call_block = call_block
                         .child(div().text_sm().text_color(rgb(t.muted)).child(note.clone()));
@@ -1273,63 +1524,25 @@ impl Render for AppView {
         }
         sidebar = sidebar.child(call_block);
 
-        // sessions: API list (with source badge) + local-only ids +
-        // sessions found by the probe.
-        let mut session_list = div().flex().flex_col().gap_1().child(
-            div()
-                .text_sm()
-                .text_color(rgb(t.muted))
-                .child("チャット".to_string()),
-        );
+        // Sessions: API list (main first, then by recency) + local-only
+        // ids + sessions found by the probe. Only the row list scrolls:
+        // the controls below it (new / rename / probe / exists check)
+        // stay visible at 700 px no matter how many sessions there are.
+        let mut session_rows = div().flex().flex_col().gap_1();
         // Rows from GET /api/sessions.
         for info in self.session_infos.clone() {
-            let active = info.id == self.session;
-            let id_clone = info.id.clone();
             let title = session_display_title(&info);
-            let title = if info.message_count > 0 {
-                format!("{title}（{}件）", info.message_count)
-            } else {
-                title
-            };
-            session_list = session_list.child(
-                div()
-                    .id(format!("session-api-{}", info.id))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(if active { rgb(t.accent) } else { rgb(t.panel) })
-                    .text_color(if active {
-                        rgb(t.accent_text)
-                    } else {
-                        rgb(t.text)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                        view.switch_session(&id_clone, cx);
-                    }))
-                    .child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(t.border))
-                            .text_xs()
-                            .text_color(if active {
-                                rgb(t.accent_text)
-                            } else {
-                                rgb(t.muted)
-                            })
-                            .child(source_badge(&info.source).to_string()),
-                    )
-                    .child(div().flex_1().text_sm().child(title)),
-            );
+            session_rows = session_rows.child(self.session_row(
+                cx,
+                format!("session-api-{}", info.id),
+                &info.id,
+                &title,
+                info.message_count,
+                &info.source,
+            ));
         }
-        // Local ids that the API list does not know (e.g. created while the
-        // harness had no /api/sessions endpoint yet).
+        // Local ids that the API list does not know (e.g. created while
+        // the harness had no /api/sessions endpoint yet).
         let api_ids: Vec<String> = self
             .session_infos
             .iter()
@@ -1339,159 +1552,94 @@ impl Render for AppView {
             if api_ids.contains(&id) {
                 continue;
             }
-            let active = id == self.session;
-            let id_clone = id.clone();
-            session_list = session_list.child(
-                div()
-                    .id(format!("session-local-{id}"))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(if active { rgb(t.accent) } else { rgb(t.panel) })
-                    .text_color(if active {
-                        rgb(t.accent_text)
-                    } else {
-                        rgb(t.text)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                        view.switch_session(&id_clone, cx);
-                    }))
-                    .child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(t.border))
-                            .text_xs()
-                            .text_color(if active {
-                                rgb(t.accent_text)
-                            } else {
-                                rgb(t.muted)
-                            })
-                            .child("ローカル".to_string()),
-                    )
-                    .child(div().flex_1().text_sm().child(id.clone())),
-            );
+            session_rows = session_rows.child(self.session_row(
+                cx,
+                format!("session-local-{id}"),
+                &id,
+                &id,
+                0,
+                "local",
+            ));
         }
         // Sessions found by the probe.
         for info in self.remote_sessions.clone() {
-            let active = info.id == self.session;
-            let id_clone = info.id.clone();
             let title = session_display_title(&info);
-            session_list = session_list.child(
-                div()
-                    .id(format!("session-remote-{}", info.id))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(if active { rgb(t.accent) } else { rgb(t.panel) })
-                    .text_color(if active {
-                        rgb(t.accent_text)
-                    } else {
-                        rgb(t.text)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                        view.switch_session(&id_clone, cx);
-                    }))
-                    .child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(t.border))
-                            .text_xs()
-                            .text_color(if active {
-                                rgb(t.accent_text)
-                            } else {
-                                rgb(t.muted)
-                            })
-                            .child("取得済み一覧".to_string()),
-                    )
-                    .child(div().flex_1().text_sm().child(title)),
-            );
+            session_rows = session_rows.child(self.session_row(
+                cx,
+                format!("session-remote-{}", info.id),
+                &info.id,
+                &title,
+                info.message_count,
+                &info.source,
+            ));
         }
-        // New session: title field + button.
-        session_list = session_list.child(
+        sidebar = sidebar.child(section_label(&t, "チャット")).child(
             div()
+                .id("session-rows")
+                .flex()
+                .flex_col()
                 .flex_1()
-                .border_1()
-                .border_color(rgb(t.border))
-                .rounded_md()
-                .child(self.new_title_input.clone()),
+                .min_h(px(60.))
+                .overflow_y_scroll()
+                .child(session_rows),
         );
-        session_list = session_list.child(
+        // New session: title field + button on one row.
+        let mut session_controls = div().flex().flex_col().gap_1().child(
             div()
-                .id("new-session")
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(t.border))
-                .bg(rgb(t.bg))
-                .cursor_pointer()
-                .on_click(cx.listener(Self::on_new_session))
-                .child("＋ 新規チャット"),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .rounded_md()
+                        .child(self.new_title_input.clone()),
+                )
+                .child(
+                    outline_button("＋ 新規チャット", &t)
+                        .id("new-session")
+                        .on_click(cx.listener(Self::on_new_session)),
+                ),
         );
-        // Rename the current session.
-        session_list = session_list.child(
+        // Rename the current session: field + button on one row.
+        session_controls = session_controls.child(
             div()
-                .flex_1()
-                .border_1()
-                .border_color(rgb(t.border))
-                .rounded_md()
-                .child(self.rename_input.clone()),
-        );
-        session_list = session_list.child(
-            div()
-                .id("rename-session")
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(t.border))
-                .bg(rgb(t.bg))
-                .cursor_pointer()
-                .on_click(cx.listener(Self::on_rename_session))
-                .child("選択中の名前を変更"),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .rounded_md()
+                        .child(self.rename_input.clone()),
+                )
+                .child(
+                    outline_button("名前を変更", &t)
+                        .id("rename-session")
+                        .on_click(cx.listener(Self::on_rename_session)),
+                ),
         );
         // Fetch the session list (probe).
-        session_list = session_list.child(
-            div()
-                .id("probe-sessions")
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(if self.probing {
-                    rgb(t.panel)
-                } else {
-                    rgb(t.accent)
-                })
-                .text_color(if self.probing {
-                    rgb(t.muted)
-                } else {
-                    rgb(t.accent_text)
-                })
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.85))
-                .on_click(cx.listener(Self::on_probe_sessions))
-                .child(if self.probing {
+        session_controls = session_controls.child(
+            outline_button(
+                if self.probing {
                     "一覧を取得中…"
                 } else {
                     "一覧を取得"
-                }),
+                },
+                &t,
+            )
+            .id("probe-sessions")
+            .on_click(cx.listener(Self::on_probe_sessions)),
         );
         if self.probing {
-            session_list = session_list.child(
+            session_controls = session_controls.child(
                 div()
                     .text_sm()
                     .text_color(rgb(t.muted))
@@ -1499,8 +1647,8 @@ impl Render for AppView {
             );
         }
         if let Some(err) = &self.probe_error {
-            session_list =
-                session_list.child(div().text_sm().text_color(rgb(t.bad)).child(err.clone()));
+            session_controls =
+                session_controls.child(div().text_sm().text_color(rgb(t.bad)).child(err.clone()));
         }
         if let Some(result) = &self.probe_result {
             if !result
@@ -1533,7 +1681,7 @@ impl Render for AppView {
                             .child("（キャッシュされた結果です）"),
                     );
                 }
-                session_list = session_list.child(probe_block);
+                session_controls = session_controls.child(probe_block);
             } else {
                 let found = result
                     .remote_sessions
@@ -1544,43 +1692,37 @@ impl Render for AppView {
                 if result.cached {
                     line.push_str("（キャッシュ）");
                 }
-                session_list =
-                    session_list.child(div().text_sm().text_color(rgb(t.ok)).child(line));
+                session_controls =
+                    session_controls.child(div().text_sm().text_color(rgb(t.ok)).child(line));
             }
         }
-        // Existence check: paste an id and open it when it exists.
-        session_list = session_list
+        // Existence check: field + button on one row.
+        session_controls = session_controls
+            .child(section_label(&t, "IDで存在確認"))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(t.muted))
-                    .child("IDで存在確認".to_string()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .border_1()
-                    .border_color(rgb(t.border))
-                    .rounded_md()
-                    .child(self.exists_input.clone()),
-            )
-            .child(
-                div()
-                    .id("check-exists")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(t.border))
-                    .bg(rgb(t.bg))
-                    .cursor_pointer()
-                    .on_click(cx.listener(Self::on_check_exists))
-                    .child("存在確認"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .rounded_md()
+                            .child(self.exists_input.clone()),
+                    )
+                    .child(
+                        outline_button("存在確認", &t)
+                            .id("check-exists")
+                            .on_click(cx.listener(Self::on_check_exists)),
+                    ),
             );
         if let Some((id, exists)) = &self.exists_result {
             if *exists {
                 let open_id = id.clone();
-                session_list = session_list
+                session_controls = session_controls
                     .child(
                         div()
                             .text_sm()
@@ -1588,21 +1730,14 @@ impl Render for AppView {
                             .child("存在する".to_string()),
                     )
                     .child(
-                        div()
+                        outline_button("このセッションを開く", &t)
                             .id("exists-open")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(t.accent))
-                            .text_color(rgb(t.accent_text))
-                            .cursor_pointer()
                             .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                                 view.switch_session(&open_id, cx);
-                            }))
-                            .child("このセッションを開く"),
+                            })),
                     );
             } else {
-                session_list = session_list.child(
+                session_controls = session_controls.child(
                     div()
                         .text_sm()
                         .text_color(rgb(t.bad))
@@ -1610,7 +1745,7 @@ impl Render for AppView {
                 );
             }
         }
-        sidebar = sidebar.child(session_list);
+        sidebar = sidebar.child(session_controls);
 
         // error / status message at the bottom of the sidebar
         let error_text = self
@@ -1640,16 +1775,9 @@ impl Render for AppView {
                             .child(format!("送信できなかったメッセージ: {preview}")),
                     )
                     .child(
-                        div()
+                        outline_button("再送する", &t)
                             .id("retry-send")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(t.accent))
-                            .text_color(rgb(t.accent_text))
-                            .cursor_pointer()
-                            .on_click(cx.listener(Self::on_retry_send))
-                            .child("再送する"),
+                            .on_click(cx.listener(Self::on_retry_send)),
                     ),
             );
         }
@@ -1663,11 +1791,15 @@ impl Render for AppView {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.chat_scroll)
-            .p_3()
-            .gap_2();
+            .p_4()
+            .gap_3();
         if self.messages.is_empty() {
             list = list.child(
                 div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_sm()
                     .text_color(rgb(t.muted))
                     .child("まだメッセージがありません。Muse に話しかけてください。"),
@@ -1695,15 +1827,9 @@ impl Render for AppView {
                         .child(self.input.clone()),
                 )
                 .child(
-                    div()
+                    filled_button("送信", t.accent, &t)
                         .id("send-button")
                         .px_4()
-                        .py_2()
-                        .rounded_md()
-                        .bg(rgb(t.accent))
-                        .text_color(rgb(t.accent_text))
-                        .cursor_pointer()
-                        .hover(|style| style.opacity(0.85))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|view, _, window, cx| {
@@ -1728,12 +1854,11 @@ impl Render for AppView {
                                     session,
                                 );
                             }),
-                        )
-                        .child("送信"),
+                        ),
                 ),
         );
 
-        // ---- activity panel ----
+        // ---- activity panel: flat hairline rows, no cards ----
         let mut activity_panel = div()
             .flex()
             .flex_col()
@@ -1763,20 +1888,17 @@ impl Render for AppView {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .overflow_y_scroll()
-                .gap_2();
+                .max_h(px(320.))
+                .overflow_y_scroll();
             for entry in self.activity.iter().rev() {
                 let result: String = entry.result.chars().take(120).collect();
                 list = list.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
+                        .py_2()
+                        .border_b_1()
                         .border_color(rgb(t.border))
-                        .bg(rgb(t.bg))
                         .child(
                             div()
                                 .flex()
@@ -1795,13 +1917,13 @@ impl Render for AppView {
                                         .child(if entry.ok { "成功" } else { "失敗" }),
                                 ),
                         )
+                        .child(div().text_sm().text_color(rgb(t.muted)).child(result))
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(rgb(t.muted))
                                 .child(entry.ts.clone()),
-                        )
-                        .child(div().text_sm().text_color(rgb(t.text)).child(result)),
+                        ),
                 );
             }
             activity_panel = activity_panel.child(list);
@@ -1827,9 +1949,21 @@ impl Render for AppView {
             for entry in entries.iter().rev().take(30) {
                 log_list = log_list.child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(t.text))
-                        .child(format!("{} {}", entry.ts, entry.text)),
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(t.muted))
+                                .child(entry.ts.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(t.text))
+                                .child(entry.text.clone()),
+                        ),
                 );
             }
         }
@@ -1851,6 +1985,7 @@ impl Render for AppView {
             .size_full()
             .bg(rgb(t.bg))
             .text_color(rgb(t.text))
+            .on_action(cx.listener(Self::on_focus_chat_input))
             .child(sidebar)
             .child(chat)
             .child(activity_panel)
@@ -1867,6 +2002,17 @@ mod tests {
             role: "user".to_string(),
             text: text.to_string(),
             ts: "2026-12-27T03:00:00+09:00".to_string(),
+            session_id: None,
+        }
+    }
+
+    fn vm_msg(id: &str, session_id: Option<&str>) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            role: "muse".to_string(),
+            text: format!("vm {id}"),
+            ts: String::new(),
+            session_id: session_id.map(|s| s.to_string()),
         }
     }
 
@@ -1960,5 +2106,69 @@ mod tests {
         assert!(is_near_bottom(px(-490.), px(500.)));
         assert!(!is_near_bottom(px(0.), px(500.)));
         assert!(!is_near_bottom(px(-100.), px(500.)));
+    }
+
+    #[test]
+    fn vm_history_untagged_window_is_kept_whole() {
+        // No event carries a session_id: the window is taken as the
+        // current chat's history, for main and for side chats alike.
+        let vm = vec![vm_msg("a", None), vm_msg("b", None)];
+        assert_eq!(filter_vm_history(vm.clone(), "main").len(), 2);
+        assert_eq!(filter_vm_history(vm, "chat-9").len(), 2);
+    }
+
+    #[test]
+    fn vm_history_tagged_window_filters_by_session() {
+        let vm = vec![
+            vm_msg("a", Some("main")),
+            vm_msg("b", Some("chat-9")),
+            vm_msg("c", None),
+        ];
+        let main = filter_vm_history(vm.clone(), "main");
+        assert_eq!(
+            main.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        let side = filter_vm_history(vm, "chat-9");
+        assert_eq!(
+            side.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["b"]
+        );
+    }
+
+    #[test]
+    fn vm_history_merge_puts_vm_first_and_dedupes() {
+        let local = vec![msg("m1", "local only"), msg("v2", "local copy")];
+        let vm = vec![vm_msg("v1", None), vm_msg("v2", None)];
+        let merged = merge_vm_history(local, vm);
+        assert_eq!(
+            merged.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["v1", "v2", "m1"]
+        );
+        // The VM copy wins for the shared id.
+        assert_eq!(merged[1].text, "vm v2");
+    }
+
+    #[test]
+    fn vm_history_survives_poll_full_replace() {
+        // The poll's first fetch replaces the list with the API's local
+        // messages; merging the kept VM history back in must restore
+        // the VM messages in front. (Regression: the first tall-window
+        // screenshot showed only the local messages.)
+        let vm = vec![vm_msg("v1", None), vm_msg("v2", None)];
+        let mut existing = merge_vm_history(vec![], vm.clone());
+        assert_eq!(existing.len(), 2);
+        let added = merge_messages(
+            &mut existing,
+            vec![msg("m1", "hello"), msg("m2", "hi")],
+            false,
+        );
+        assert!(added);
+        assert_eq!(existing.len(), 2); // full replace wiped the VM rows
+        let restored = merge_vm_history(existing, vm);
+        assert_eq!(
+            restored.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["v1", "v2", "m1", "m2"]
+        );
     }
 }

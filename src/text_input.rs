@@ -31,6 +31,7 @@ actions!(
         Cut,
         Copy,
         Submit,
+        Clear,
         Quit,
     ]
 );
@@ -56,6 +57,8 @@ pub fn text_input_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("end", End, None),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
         KeyBinding::new("enter", Submit, None),
+        // Esc clears the field (and any selection) without submitting.
+        KeyBinding::new("escape", Clear, None),
     ]
 }
 
@@ -125,6 +128,11 @@ impl TextInput {
         if let Some(on_submit) = self.on_submit.clone() {
             on_submit(text);
         }
+    }
+
+    /// Esc: clear the field (and any selection) without submitting.
+    fn clear_action(&mut self, _: &Clear, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset(window, cx);
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -743,6 +751,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::clear_action))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

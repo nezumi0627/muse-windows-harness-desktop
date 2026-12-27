@@ -10,7 +10,7 @@ use gpui::{App, AppContext, Bounds, KeyBinding, QuitMode, WindowBounds, WindowOp
 use gpui_platform::application;
 
 use muse_windows_harness_desktop::api::ApiClient;
-use muse_windows_harness_desktop::app::AppView;
+use muse_windows_harness_desktop::app::{AppView, FocusChatInput};
 use muse_windows_harness_desktop::text_input::{self, text_input_bindings};
 
 fn main() {
@@ -20,6 +20,9 @@ fn main() {
             cx.bind_keys(text_input_bindings());
             cx.bind_keys([KeyBinding::new("cmd-q", text_input::Quit, None)]);
             cx.on_action(|_: &text_input::Quit, cx| cx.quit());
+            // Ctrl+K focuses the chat input from anywhere in the window;
+            // the action itself is handled by the app view.
+            cx.bind_keys([KeyBinding::new("ctrl-k", FocusChatInput, None)]);
 
             let bounds = Bounds::centered(None, size(px(1160.0), px(700.0)), cx);
             let opening = cx.open_window(

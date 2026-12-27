@@ -19,6 +19,14 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// A send that failed, kept in state.json so "再送する" survives a
+/// restart. Cleared when the retry succeeds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FailedSendState {
+    pub text: String,
+    pub session: String,
+}
+
 /// Everything the desktop app remembers between runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppState {
@@ -28,6 +36,8 @@ pub struct AppState {
     pub sessions: Vec<String>,
     #[serde(default = "default_session")]
     pub current_session: String,
+    #[serde(default)]
+    pub failed_send: Option<FailedSendState>,
 }
 
 fn default_session() -> String {
@@ -40,6 +50,7 @@ impl Default for AppState {
             theme: ThemeMode::Light,
             sessions: vec!["main".to_string()],
             current_session: "main".to_string(),
+            failed_send: None,
         }
     }
 }
@@ -126,10 +137,43 @@ mod tests {
             theme: ThemeMode::Dark,
             sessions: vec!["main".into(), "chat-123".into()],
             current_session: "chat-123".into(),
+            failed_send: None,
         };
         state.save_to(&path).expect("save");
         let loaded = AppState::load_from(&path).expect("load");
         assert_eq!(loaded, state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn failed_send_round_trip() {
+        let path = tmp_path("failed-send");
+        let _ = std::fs::remove_file(&path);
+        let state = AppState {
+            failed_send: Some(FailedSendState {
+                text: "やあ".into(),
+                session: "main".into(),
+            }),
+            ..Default::default()
+        };
+        state.save_to(&path).expect("save");
+        let loaded = AppState::load_from(&path).expect("load");
+        assert_eq!(loaded.failed_send, state.failed_send);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_state_without_failed_send_still_loads() {
+        // State files written before the failed-send field existed have
+        // no such key; they must keep loading with failed_send None.
+        let path = tmp_path("old-state");
+        std::fs::write(
+            &path,
+            r#"{"theme":"light","sessions":["main"],"current_session":"main"}"#,
+        )
+        .expect("write");
+        let loaded = AppState::load_from(&path).expect("load");
+        assert_eq!(loaded.failed_send, None);
         let _ = std::fs::remove_file(&path);
     }
 

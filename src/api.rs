@@ -40,6 +40,10 @@ pub struct ChatMessage {
     pub text: String,
     #[serde(default)]
     pub ts: String,
+    /// The VM chat this message belongs to, when the reply names one
+    /// (`GET /api/vm-history` only; local history leaves it empty).
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -130,6 +134,15 @@ pub struct ActivityEntry {
 struct MessagesResponse {
     #[serde(default)]
     messages: Vec<ChatMessage>,
+}
+
+/// The VM's own chat history (`GET /api/vm-history`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VmHistoryResponse {
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -358,6 +371,12 @@ impl ApiClient {
         }
         let resp = self.get(&path)?;
         Ok(Self::parse::<MessagesResponse>(resp)?.messages)
+    }
+
+    /// The VM's own chat history (`GET /api/vm-history?limit=n`).
+    pub fn vm_history(&self, limit: u32) -> Result<VmHistoryResponse, ApiError> {
+        let resp = self.get(&format!("/api/vm-history?limit={limit}"))?;
+        Self::parse(resp)
     }
 
     pub fn serve_start(&self, yolo: bool) -> Result<(bool, bool), ApiError> {
