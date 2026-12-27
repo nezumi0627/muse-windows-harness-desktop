@@ -1,5 +1,8 @@
 [toolchain]
-# GPUI 0.3.0 needs Rust >= 1.87 (std::hint::cold_path, std::mem::DropGuard,
-# edition 2024). Older toolchains fail with E0425/E0658 in gpui's geometry.rs,
+# GPUI 0.3.0 needs Rust >= 1.100:
+#   - f32::consts::GOLDEN_RATIO (stable 1.94)
+#   - std::hint::cold_path (stable 1.95)
+#   - std::mem::DropGuard (stable 1.100)
+# Older toolchains fail with E0425/E0658 in gpui's geometry.rs,
 # profiler.rs and app.rs. rustup installs this automatically when missing.
-channel = "1.87"
+channel = "1.100"
