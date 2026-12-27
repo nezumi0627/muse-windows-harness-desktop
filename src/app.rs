@@ -6,14 +6,18 @@
 //! subtraction (2026-12-27, research-backed): one status line instead
 //! of six status rows, serve is outline while running, diagnostics
 //! behind a 「詳細」 disclosure, no per-message timestamps, two-line
-//! activity entries, collapsible log.
+//! activity entries, collapsible log. Sidebar refinement (2026-12-27):
+//! 8 px inside a group, 16 px between groups; YOLO is a quiet
+//! label/value setting row instead of a second button-shaped box;
+//! session rows are one line (title + source, count removed);
+//! the field buttons share one fixed width so the fields line up.
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Entity, Focusable, MouseButton, Pixels, Render, ScrollHandle, Stateful,
-    Window, actions, div, prelude::*, px, relative, rgb,
+    ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton, Pixels, Render, ScrollHandle,
+    Stateful, Window, actions, div, prelude::*, px, relative, rgb,
 };
 
 actions!(app, [FocusChatInput]);
@@ -1103,29 +1107,34 @@ impl AppView {
             .child(div().text_sm().text_color(rgb(t.text)).child(text))
     }
 
-    /// One session row, design B: title and message count on the first
-    /// line, the source (except main, where title and source would
-    /// repeat) in small grey text below. The selected row is a light
-    /// grey fill; the selected title is not bolded, so selecting never
-    /// shifts the layout. `element_id` must be unique across the list.
+    /// One session row, one line: title left, source right in small
+    /// grey text (except main, where title and source would repeat).
+    /// The message count is gone — a count is not something the reader
+    /// acts on, and it was the second line that made every row feel
+    /// heavy. Rows are 36 px tall, the same height as the buttons, so
+    /// the list and the controls share one rhythm. The selected row is
+    /// a light grey fill; the selected title is not bolded, so
+    /// selecting never shifts the layout. `element_id` must be unique
+    /// across the list.
     fn session_row(
         &self,
         cx: &mut Context<Self>,
         element_id: String,
         id: &str,
         title: &str,
-        message_count: u64,
         source: &str,
     ) -> Stateful<gpui::Div> {
         let t = self.theme();
         let active = id == self.session;
         let id_clone = id.to_string();
-        let mut row = div()
+        div()
             .id(element_id)
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
+            .gap_2()
             .px_2()
-            .py_1()
+            .py_2()
             .rounded_md()
             .bg(if active {
                 rgb(t.selected_bg)
@@ -1139,35 +1148,20 @@ impl AppView {
             }))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(rgb(t.text))
-                            .child(title.to_string()),
-                    )
-                    .child(if message_count > 0 {
-                        div()
-                            .text_xs()
-                            .text_color(rgb(t.muted))
-                            .child(format!("{message_count}件"))
-                    } else {
-                        div()
-                    }),
-            );
-        if source != "main" {
-            row = row.child(
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_sm()
+                    .text_color(rgb(t.text))
+                    .child(title.to_string()),
+            )
+            .child(if source != "main" {
                 div()
                     .text_xs()
                     .text_color(rgb(t.muted))
-                    .child(source_badge(source).to_string()),
-            );
-        }
-        row
+                    .child(source_badge(source).to_string())
+            } else {
+                div()
+            })
     }
 }
 
@@ -1177,6 +1171,13 @@ fn section_label(theme: &Theme, text: &str) -> gpui::Div {
         .text_sm()
         .text_color(rgb(theme.muted))
         .child(text.to_string())
+}
+
+/// Breathing room between sidebar groups. The sidebar's outer gap is
+/// 4 px, so a group boundary reads as 4 + 8 + 4 = 16 px while items
+/// inside a group sit 8 px apart.
+fn v_spacer() -> gpui::Div {
+    div().h(px(8.))
 }
 
 /// An outline button: border + background, no fill. Everything except
@@ -1269,6 +1270,12 @@ impl Render for AppView {
         let call_state = self.call.state();
 
         // ---- sidebar (compact: everything fits in 700 px) ----
+        // Rhythm: 8 px inside a group, 16 px between groups (4 px
+        // outer gap + an 8 px spacer). The session list is the
+        // sidebar's dominant element; every other control is one
+        // quiet row. Sidebar refinement (2026-12-27): the old layout
+        // used the same 4 px gap for everything, so the groups blurred
+        // into one continuous stack.
         let mut sidebar = div()
             .id("sidebar")
             .flex()
@@ -1284,78 +1291,95 @@ impl Render for AppView {
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .text_lg()
-                            .text_color(rgb(t.text))
-                            .child("Muse Harness".to_string()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child("Muse Harness".to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("theme-toggle")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(t.border))
+                                    .bg(rgb(t.bg))
+                                    .text_color(rgb(t.text))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.85))
+                                    .on_click(cx.listener(Self::on_theme_toggle))
+                                    .child(match self.theme {
+                                        ThemeMode::Light => "ダーク",
+                                        ThemeMode::Dark => "ライト",
+                                    }),
+                            ),
                     )
-                    .child(
-                        div()
-                            .id("theme-toggle")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(t.border))
-                            .bg(rgb(t.bg))
-                            .text_color(rgb(t.text))
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.85))
-                            .on_click(cx.listener(Self::on_theme_toggle))
-                            .child(match self.theme {
-                                ThemeMode::Light => "ダーク",
-                                ThemeMode::Dark => "ライト",
-                            }),
-                    ),
+                    .child(self.status_line()),
             )
-            .child(self.status_line());
+            .child(v_spacer());
 
+        // serve + YOLO: one group, 8 px apart.
+        let mut controls = div().flex().flex_col().gap_2();
         // serve start/stop: outline while running, blue-filled only
         // when stopped. Red is failure-only, so a running serve is
         // never a red fill.
         if serve_running {
-            sidebar = sidebar.child(
+            controls = controls.child(
                 outline_button("serve を停止", &t)
                     .id("serve-toggle")
                     .on_click(cx.listener(Self::on_serve_toggle)),
             );
         } else {
-            sidebar = sidebar.child(
+            controls = controls.child(
                 filled_button("serve を開始", t.accent, &t)
                     .id("serve-toggle")
                     .on_click(cx.listener(Self::on_serve_toggle)),
             );
         }
 
-        // YOLO toggle + warning
-        sidebar = sidebar.child(
+        // YOLO: a quiet setting row, not a second button-shaped box.
+        // Label left, state right; enabled shows the warn fill and a
+        // red state word, so the warning is still visible.
+        controls = controls.child(
             div()
                 .id("yolo-toggle")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .border_1()
-                .border_color(if yolo { rgb(t.bad) } else { rgb(t.border) })
                 .bg(if yolo { rgb(t.warn_bg) } else { rgb(t.bg) })
                 .text_color(rgb(t.text))
                 .cursor_pointer()
                 .hover(|style| style.opacity(0.85))
                 .on_click(cx.listener(Self::on_yolo_toggle))
-                .child(format!(
-                    "YOLO: {}",
-                    if yolo {
-                        "有効（クリックで無効化）"
-                    } else {
-                        "無効"
-                    }
-                )),
+                .child(div().text_sm().child("YOLO".to_string()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(if yolo { t.bad } else { t.muted }))
+                        .child(if yolo {
+                            "有効".to_string()
+                        } else {
+                            "無効".to_string()
+                        }),
+                ),
         );
         if self.yolo_confirm {
-            sidebar = sidebar.child(
+            controls = controls.child(
                 div()
                     .flex()
                     .flex_col()
@@ -1389,6 +1413,7 @@ impl Render for AppView {
                     ),
             );
         }
+        sidebar = sidebar.child(controls).child(v_spacer());
 
         // ---- call section ----
         let mut call_block = div().flex().flex_col().gap_2().child(
@@ -1472,7 +1497,7 @@ impl Render for AppView {
                 }
             }
         }
-        sidebar = sidebar.child(call_block);
+        sidebar = sidebar.child(call_block).child(v_spacer());
 
         // Sessions: API list (main first, then by recency) + local-only
         // ids + sessions found by the probe. Only the row list scrolls:
@@ -1487,7 +1512,6 @@ impl Render for AppView {
                 format!("session-api-{}", info.id),
                 &info.id,
                 &title,
-                info.message_count,
                 &info.source,
             ));
         }
@@ -1507,7 +1531,6 @@ impl Render for AppView {
                 format!("session-local-{id}"),
                 &id,
                 &id,
-                0,
                 "local",
             ));
         }
@@ -1519,7 +1542,6 @@ impl Render for AppView {
                 format!("session-remote-{}", info.id),
                 &info.id,
                 &title,
-                info.message_count,
                 &info.source,
             ));
         }
@@ -1533,8 +1555,10 @@ impl Render for AppView {
                 .overflow_y_scroll()
                 .child(session_rows),
         );
-        // New session: title field + button on one row.
-        let mut session_controls = div().flex().flex_col().gap_1().child(
+        // New session: title field + button on one row. The two
+        // action buttons share one fixed width, so the two fields
+        // line up; same-level controls, same size.
+        let mut session_controls = div().flex().flex_col().gap_2().child(
             div()
                 .flex()
                 .flex_row()
@@ -1550,6 +1574,7 @@ impl Render for AppView {
                 )
                 .child(
                     outline_button("＋ 新規", &t)
+                        .w(px(112.))
                         .id("new-session")
                         .on_click(cx.listener(Self::on_new_session)),
                 ),
@@ -1571,11 +1596,12 @@ impl Render for AppView {
                 )
                 .child(
                     outline_button("名前を変更", &t)
+                        .w(px(112.))
                         .id("rename-session")
                         .on_click(cx.listener(Self::on_rename_session)),
                 ),
         );
-        sidebar = sidebar.child(session_controls);
+        sidebar = sidebar.child(session_controls).child(v_spacer());
         // Diagnostics (probe + exists check) live behind a 「詳細」
         // disclosure: they are once-per-debug controls, not daily
         // ones, so they no longer take prime sidebar space. The open
@@ -1685,6 +1711,7 @@ impl Render for AppView {
                     )
                     .child(
                         outline_button("存在確認", &t)
+                            .w(px(112.))
                             .id("check-exists")
                             .on_click(cx.listener(Self::on_check_exists)),
                     ),
