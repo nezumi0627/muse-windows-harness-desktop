@@ -11,7 +11,8 @@ use gpui::{
 };
 
 use crate::api::{
-    ActivityEntry, ApiClient, ApiError, ChatMessage, Status, try_spawn_api, wait_for_api,
+    ActivityEntry, ApiClient, ApiError, ChatMessage, ProbeResult, SessionInfo, Status,
+    try_spawn_api, wait_for_api,
 };
 use crate::call::{CallKind, CallManager, CallPhase};
 use crate::eventlog::{EventLog, now_hhmmss};
@@ -152,6 +153,35 @@ fn is_near_bottom(offset: Pixels, max_offset: Pixels) -> bool {
     offset + max_offset < px(24.)
 }
 
+/// A session action requested from a sidebar text field (Enter key).
+/// Button clicks call `handle_session_request` directly; Enter submits
+/// queue the request here and the poll loop drains it (at most ~2 s later).
+#[derive(Debug, Clone)]
+enum SessionRequest {
+    Create(Option<String>),
+    Rename(String),
+    CheckExists(String),
+}
+
+/// Source badge label for a session row.
+fn source_badge(source: &str) -> &'static str {
+    match source {
+        "main" => "メイン",
+        "local" => "ローカル",
+        "remote" => "取得済み一覧",
+        _ => "その他",
+    }
+}
+
+/// Display title of a session: the title when set, otherwise the id.
+fn session_display_title(info: &SessionInfo) -> String {
+    if info.title.trim().is_empty() {
+        info.id.clone()
+    } else {
+        info.title.clone()
+    }
+}
+
 pub struct AppView {
     client: Arc<ApiClient>,
     input: Entity<TextInput>,
@@ -163,6 +193,24 @@ pub struct AppView {
     chat_scroll: ScrollHandle,
     session: String,
     sessions: Vec<String>,
+    /// Sessions reported by `GET /api/sessions` (v0.5.0), refreshed by polling.
+    session_infos: Vec<SessionInfo>,
+    /// Sessions found by the last probe (`POST /api/sessions/probe`).
+    remote_sessions: Vec<SessionInfo>,
+    /// Title for a new session (empty = auto-generated).
+    new_title_input: Entity<TextInput>,
+    /// New title for the current session.
+    rename_input: Entity<TextInput>,
+    /// Session id to check with `GET /api/sessions/{id}/exists`.
+    exists_input: Entity<TextInput>,
+    /// Requests queued by Enter in the sidebar fields.
+    session_requests: Arc<Mutex<Vec<SessionRequest>>>,
+    /// A probe (`POST /api/sessions/probe`) is running.
+    probing: bool,
+    probe_result: Option<ProbeResult>,
+    probe_error: Option<String>,
+    /// (checked id, exists) from the last existence check.
+    exists_result: Option<(String, bool)>,
     activity: Vec<ActivityEntry>,
     yolo_confirm: bool,
     theme: ThemeMode,
@@ -224,6 +272,48 @@ impl AppView {
         input.update(cx, |input, _| {
             input.set_colors(colors.bg, colors.accent, colors.muted)
         });
+        // Sidebar fields. Enter queues a request; the poll loop drains the
+        // queue (buttons call the same handlers directly).
+        let session_requests: Arc<Mutex<Vec<SessionRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let mk_request_input = |cx: &mut Context<Self>,
+                                placeholder: &str,
+                                make: fn(String) -> SessionRequest,
+                                queue: Arc<Mutex<Vec<SessionRequest>>>|
+         -> Entity<TextInput> {
+            let on_submit: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text: String| {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                if let Ok(mut q) = queue.lock() {
+                    q.push(make(text));
+                }
+            });
+            let entity = cx.new(|cx| TextInput::new(cx, placeholder, Some(on_submit)));
+            let colors = theme_colors(theme);
+            entity.update(cx, |input, _| {
+                input.set_colors(colors.bg, colors.accent, colors.muted)
+            });
+            entity
+        };
+        let new_title_input = mk_request_input(
+            cx,
+            "新規チャットのタイトル（空で自動）",
+            |t| SessionRequest::Create(Some(t)),
+            session_requests.clone(),
+        );
+        let rename_input = mk_request_input(
+            cx,
+            "選択中のチャットの新しい名前",
+            SessionRequest::Rename,
+            session_requests.clone(),
+        );
+        let exists_input = mk_request_input(
+            cx,
+            "チャットUUIDなどを貼り付け",
+            SessionRequest::CheckExists,
+            session_requests.clone(),
+        );
         let log = EventLog::new();
         let call = CallManager::new(log.clone());
         let mut view = Self {
@@ -237,6 +327,16 @@ impl AppView {
             chat_scroll: ScrollHandle::new(),
             session,
             sessions,
+            session_infos: Vec::new(),
+            remote_sessions: Vec::new(),
+            new_title_input,
+            rename_input,
+            exists_input,
+            session_requests,
+            probing: false,
+            probe_result: None,
+            probe_error: None,
+            exists_result: None,
             activity: Vec::new(),
             yolo_confirm: false,
             theme,
@@ -297,7 +397,7 @@ impl AppView {
                 else {
                     break;
                 };
-                let (status, messages, activity) = {
+                let (status, messages, activity, session_infos) = {
                     let client = client.clone();
                     let session = session.clone();
                     let since = since.clone();
@@ -306,11 +406,25 @@ impl AppView {
                             let status = client.status();
                             let messages = client.messages(&session, since.as_deref());
                             let activity = client.activity();
-                            (status, messages, activity)
+                            let session_infos = client.list_sessions();
+                            (status, messages, activity, session_infos)
                         })
                         .await
                 };
                 let _ = view.update(cx, |view, cx| {
+                    // Requests queued by Enter in the sidebar fields.
+                    let queued = view
+                        .session_requests
+                        .lock()
+                        .ok()
+                        .map(|mut q| std::mem::take(&mut *q))
+                        .unwrap_or_default();
+                    for req in queued {
+                        view.handle_session_request(req, cx);
+                    }
+                    if let Ok(infos) = session_infos {
+                        view.session_infos = infos;
+                    }
                     match status {
                         Ok(status) => {
                             if view.api_failures > 0 {
@@ -497,6 +611,15 @@ impl AppView {
         self.input.update(cx, |input, _| {
             input.set_colors(colors.bg, colors.accent, colors.muted)
         });
+        self.new_title_input.update(cx, |input, _| {
+            input.set_colors(colors.bg, colors.accent, colors.muted)
+        });
+        self.rename_input.update(cx, |input, _| {
+            input.set_colors(colors.bg, colors.accent, colors.muted)
+        });
+        self.exists_input.update(cx, |input, _| {
+            input.set_colors(colors.bg, colors.accent, colors.muted)
+        });
         self.save_state();
         cx.notify();
     }
@@ -546,21 +669,193 @@ impl AppView {
         cx.notify();
     }
 
-    fn on_new_session(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let id = format!("chat-{secs}");
-        self.sessions.push(id.clone());
-        self.switch_session(&id, cx);
-        self.save_state();
+    /// Create a session from the title field (empty title = auto-generated
+    /// by the harness) and switch to it. Falls back to a local id when the
+    /// harness has no `/api/sessions` endpoint yet (pre-v0.5.0).
+    fn on_new_session(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.new_title_input.read(cx).text();
+        self.new_title_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        let title = title.trim().to_string();
+        self.handle_session_request(
+            SessionRequest::Create(if title.is_empty() { None } else { Some(title) }),
+            cx,
+        );
+    }
+
+    /// Rename the current session to the text in the rename field.
+    fn on_rename_session(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.rename_input.read(cx).text();
+        self.rename_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        self.handle_session_request(SessionRequest::Rename(title), cx);
+    }
+
+    /// Check whether the id in the exists field is a known session.
+    fn on_check_exists(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let id = self.exists_input.read(cx).text();
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return;
+        }
+        self.handle_session_request(SessionRequest::CheckExists(id), cx);
+    }
+
+    /// Run a session probe (`POST /api/sessions/probe`) and show the result.
+    /// While probing the button is disabled (guarded here and dimmed in
+    /// the render).
+    fn on_probe_sessions(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.probing {
+            return;
+        }
+        self.probing = true;
+        self.probe_error = None;
+        self.probe_result = None;
+        let client = self.client.clone();
+        let session = self.session.clone();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.probe_sessions(Some(&session)) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.probing = false;
+                match result {
+                    Ok(result) => {
+                        view.remote_sessions = result.remote_sessions.clone().unwrap_or_default();
+                        let found = view.remote_sessions.len();
+                        if found > 0 {
+                            view.log
+                                .push(format!("一覧取得で {found}件のセッションが見つかりました"));
+                        } else {
+                            view.log
+                                .push("一覧取得: 一覧APIは見つかりませんでした".to_string());
+                        }
+                        view.probe_result = Some(result);
+                    }
+                    Err(e) => {
+                        view.probe_error = Some(e.to_string());
+                        view.log.push(format!("一覧取得に失敗しました: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Execute a session request on a worker thread and apply the outcome
+    /// on the UI thread. Used by the sidebar buttons directly and by the
+    /// poll loop for requests queued with Enter.
+    fn handle_session_request(&mut self, req: SessionRequest, cx: &mut Context<Self>) {
+        match req {
+            SessionRequest::Create(title) => {
+                let client = self.client.clone();
+                cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let created = client.create_session(title.as_deref())?;
+                            let list = client.list_sessions().unwrap_or_default();
+                            Ok::<_, ApiError>((created, list))
+                        })
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        match result {
+                            Ok((created, list)) => {
+                                view.session_infos = list;
+                                let title = session_display_title(&created);
+                                view.log.push(format!("セッションを作成しました: {title}"));
+                                view.switch_session(&created.id, cx);
+                            }
+                            Err(e) => {
+                                // Old harness without the endpoint: keep the
+                                // previous local-only behaviour.
+                                let secs = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let id = format!("chat-{secs}");
+                                view.sessions.push(id.clone());
+                                view.log.push(format!(
+                                    "APIでの作成に失敗したためローカルで作成しました: {e}"
+                                ));
+                                view.switch_session(&id, cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+            SessionRequest::Rename(title) => {
+                let id = self.session.clone();
+                let client = self.client.clone();
+                cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let renamed = client.rename_session(&id, &title)?;
+                            let list = client.list_sessions().unwrap_or_default();
+                            Ok::<_, ApiError>((renamed, list))
+                        })
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        match result {
+                            Ok((renamed, list)) => {
+                                view.session_infos = list;
+                                view.log.push(format!(
+                                    "名前を変更しました: {}",
+                                    session_display_title(&renamed)
+                                ));
+                            }
+                            Err(e) => {
+                                view.status_error = Some(format!("名前の変更に失敗しました: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            SessionRequest::CheckExists(id) => {
+                let client = self.client.clone();
+                let id_for_result = id.clone();
+                cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { client.session_exists(&id) })
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        match result {
+                            Ok(exists) => {
+                                view.exists_result = Some((id_for_result, exists));
+                                view.status_error = None;
+                            }
+                            Err(e) => {
+                                view.exists_result = None;
+                                view.status_error = Some(format!("存在確認に失敗しました: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     fn switch_session(&mut self, id: &str, cx: &mut Context<Self>) {
         self.session = id.to_string();
         self.messages.clear();
         self.last_message_id = None;
+        if !self.sessions.contains(&id.to_string()) {
+            self.sessions.push(id.to_string());
+        }
         if let Ok(mut current) = self.current_session.write() {
             *current = id.to_string();
         }
@@ -657,10 +952,12 @@ impl Render for AppView {
 
         // ---- sidebar ----
         let mut sidebar = div()
+            .id("sidebar")
             .flex()
             .flex_col()
-            .w(px(220.))
+            .w(px(260.))
             .h_full()
+            .overflow_y_scroll()
             .bg(rgb(t.panel))
             .border_r_1()
             .border_color(rgb(t.border))
@@ -976,19 +1273,31 @@ impl Render for AppView {
         }
         sidebar = sidebar.child(call_block);
 
-        // sessions
+        // sessions: API list (with source badge) + local-only ids +
+        // sessions found by the probe.
         let mut session_list = div().flex().flex_col().gap_1().child(
             div()
                 .text_sm()
                 .text_color(rgb(t.muted))
                 .child("チャット".to_string()),
         );
-        for id in self.sessions.clone() {
-            let active = id == self.session;
-            let id_clone = id.clone();
+        // Rows from GET /api/sessions.
+        for info in self.session_infos.clone() {
+            let active = info.id == self.session;
+            let id_clone = info.id.clone();
+            let title = session_display_title(&info);
+            let title = if info.message_count > 0 {
+                format!("{title}（{}件）", info.message_count)
+            } else {
+                title
+            };
             session_list = session_list.child(
                 div()
-                    .id(format!("session-{id}"))
+                    .id(format!("session-api-{}", info.id))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
                     .px_2()
                     .py_1()
                     .rounded_md()
@@ -1002,9 +1311,124 @@ impl Render for AppView {
                     .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                         view.switch_session(&id_clone, cx);
                     }))
-                    .child(id.clone()),
+                    .child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .text_xs()
+                            .text_color(if active {
+                                rgb(t.accent_text)
+                            } else {
+                                rgb(t.muted)
+                            })
+                            .child(source_badge(&info.source).to_string()),
+                    )
+                    .child(div().flex_1().text_sm().child(title)),
             );
         }
+        // Local ids that the API list does not know (e.g. created while the
+        // harness had no /api/sessions endpoint yet).
+        let api_ids: Vec<String> = self
+            .session_infos
+            .iter()
+            .map(|info| info.id.clone())
+            .collect();
+        for id in self.sessions.clone() {
+            if api_ids.contains(&id) {
+                continue;
+            }
+            let active = id == self.session;
+            let id_clone = id.clone();
+            session_list = session_list.child(
+                div()
+                    .id(format!("session-local-{id}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if active { rgb(t.accent) } else { rgb(t.panel) })
+                    .text_color(if active {
+                        rgb(t.accent_text)
+                    } else {
+                        rgb(t.text)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        view.switch_session(&id_clone, cx);
+                    }))
+                    .child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .text_xs()
+                            .text_color(if active {
+                                rgb(t.accent_text)
+                            } else {
+                                rgb(t.muted)
+                            })
+                            .child("ローカル".to_string()),
+                    )
+                    .child(div().flex_1().text_sm().child(id.clone())),
+            );
+        }
+        // Sessions found by the probe.
+        for info in self.remote_sessions.clone() {
+            let active = info.id == self.session;
+            let id_clone = info.id.clone();
+            let title = session_display_title(&info);
+            session_list = session_list.child(
+                div()
+                    .id(format!("session-remote-{}", info.id))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if active { rgb(t.accent) } else { rgb(t.panel) })
+                    .text_color(if active {
+                        rgb(t.accent_text)
+                    } else {
+                        rgb(t.text)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        view.switch_session(&id_clone, cx);
+                    }))
+                    .child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .text_xs()
+                            .text_color(if active {
+                                rgb(t.accent_text)
+                            } else {
+                                rgb(t.muted)
+                            })
+                            .child("取得済み一覧".to_string()),
+                    )
+                    .child(div().flex_1().text_sm().child(title)),
+            );
+        }
+        // New session: title field + button.
+        session_list = session_list.child(
+            div()
+                .flex_1()
+                .border_1()
+                .border_color(rgb(t.border))
+                .rounded_md()
+                .child(self.new_title_input.clone()),
+        );
         session_list = session_list.child(
             div()
                 .id("new-session")
@@ -1018,6 +1442,174 @@ impl Render for AppView {
                 .on_click(cx.listener(Self::on_new_session))
                 .child("＋ 新規チャット"),
         );
+        // Rename the current session.
+        session_list = session_list.child(
+            div()
+                .flex_1()
+                .border_1()
+                .border_color(rgb(t.border))
+                .rounded_md()
+                .child(self.rename_input.clone()),
+        );
+        session_list = session_list.child(
+            div()
+                .id("rename-session")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(t.border))
+                .bg(rgb(t.bg))
+                .cursor_pointer()
+                .on_click(cx.listener(Self::on_rename_session))
+                .child("選択中の名前を変更"),
+        );
+        // Fetch the session list (probe).
+        session_list = session_list.child(
+            div()
+                .id("probe-sessions")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(if self.probing {
+                    rgb(t.panel)
+                } else {
+                    rgb(t.accent)
+                })
+                .text_color(if self.probing {
+                    rgb(t.muted)
+                } else {
+                    rgb(t.accent_text)
+                })
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.85))
+                .on_click(cx.listener(Self::on_probe_sessions))
+                .child(if self.probing {
+                    "一覧を取得中…"
+                } else {
+                    "一覧を取得"
+                }),
+        );
+        if self.probing {
+            session_list = session_list.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(t.muted))
+                    .child("一覧APIを探しています…"),
+            );
+        }
+        if let Some(err) = &self.probe_error {
+            session_list =
+                session_list.child(div().text_sm().text_color(rgb(t.bad)).child(err.clone()));
+        }
+        if let Some(result) = &self.probe_result {
+            if !result
+                .remote_sessions
+                .as_ref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            {
+                let mut probe_block = div().flex().flex_col().gap_1().child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(t.text))
+                        .child("一覧APIは見つからなかった".to_string()),
+                );
+                for probe in &result.probes {
+                    let line = format!("{} {} → {}", probe.method, probe.path, probe.status);
+                    let line = if probe.summary.is_empty() {
+                        line
+                    } else {
+                        format!("{line}（{}）", probe.summary)
+                    };
+                    probe_block =
+                        probe_block.child(div().text_sm().text_color(rgb(t.muted)).child(line));
+                }
+                if result.cached {
+                    probe_block = probe_block.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(t.muted))
+                            .child("（キャッシュされた結果です）"),
+                    );
+                }
+                session_list = session_list.child(probe_block);
+            } else {
+                let found = result
+                    .remote_sessions
+                    .as_ref()
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                let mut line = format!("一覧APIで {found}件見つかりました");
+                if result.cached {
+                    line.push_str("（キャッシュ）");
+                }
+                session_list =
+                    session_list.child(div().text_sm().text_color(rgb(t.ok)).child(line));
+            }
+        }
+        // Existence check: paste an id and open it when it exists.
+        session_list = session_list
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(t.muted))
+                    .child("IDで存在確認".to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .rounded_md()
+                    .child(self.exists_input.clone()),
+            )
+            .child(
+                div()
+                    .id("check-exists")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .bg(rgb(t.bg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(Self::on_check_exists))
+                    .child("存在確認"),
+            );
+        if let Some((id, exists)) = &self.exists_result {
+            if *exists {
+                let open_id = id.clone();
+                session_list = session_list
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(t.ok))
+                            .child("存在する".to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("exists-open")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(t.accent))
+                            .text_color(rgb(t.accent_text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                view.switch_session(&open_id, cx);
+                            }))
+                            .child("このセッションを開く"),
+                    );
+            } else {
+                session_list = session_list.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(t.bad))
+                        .child("存在しない（そのIDでは開けない）".to_string()),
+                );
+            }
+        }
         sidebar = sidebar.child(session_list);
 
         // error / status message at the bottom of the sidebar
@@ -1334,6 +1926,30 @@ mod tests {
         let mut existing = vec![];
         let added = merge_messages(&mut existing, vec![msg("m1", "hello")], false);
         assert!(added);
+    }
+
+    #[test]
+    fn source_badges() {
+        assert_eq!(source_badge("main"), "メイン");
+        assert_eq!(source_badge("local"), "ローカル");
+        assert_eq!(source_badge("remote"), "取得済み一覧");
+        assert_eq!(source_badge("other"), "その他");
+    }
+
+    #[test]
+    fn display_title_falls_back_to_id() {
+        let titled = SessionInfo {
+            id: "chat-1".to_string(),
+            title: "テスト".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(session_display_title(&titled), "テスト");
+        let untitled = SessionInfo {
+            id: "chat-2".to_string(),
+            title: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(session_display_title(&untitled), "chat-2");
     }
 
     #[test]

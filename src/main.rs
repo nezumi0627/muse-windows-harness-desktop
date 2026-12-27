@@ -21,7 +21,7 @@ fn main() {
             cx.bind_keys([KeyBinding::new("cmd-q", text_input::Quit, None)]);
             cx.on_action(|_: &text_input::Quit, cx| cx.quit());
 
-            let bounds = Bounds::centered(None, size(px(1100.0), px(700.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1160.0), px(700.0)), cx);
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
